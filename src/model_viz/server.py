@@ -19,6 +19,7 @@ from model_viz.readers import (
     read_safetensors,
     safetensors_tensor_count,
 )
+from model_viz.viewer import render_index
 
 
 def list_models(models_dir: Path) -> list[Path]:
@@ -75,6 +76,15 @@ def h_tensors(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, rows
 
 
+class HtmlBody(str):
+    """Marks a handler payload as HTML rather than JSON."""
+
+
+def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    ids = list(dict.fromkeys(p.stem for p in list_models(handler.server.models_dir)))
+    return 200, HtmlBody(render_index(ids))
+
+
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
     path = resolve(handler.server.models_dir, unquote(m.group(1)))
     if path is None:
@@ -95,6 +105,7 @@ def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
 ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models$"), h_models),
     ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
+    ("GET", re.compile(r"^/view$"), h_view),
     ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
 ]
@@ -123,6 +134,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _send_html(self, status: int, text: str) -> None:
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def _dispatch(self) -> None:
         path = urlsplit(self.path).path
         allowed = []
@@ -133,7 +153,10 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 if method == self.command:
                     status, payload = fn(self, m)
-                    self._send(status, payload)
+                    if isinstance(payload, HtmlBody):
+                        self._send_html(status, payload)
+                    else:
+                        self._send(status, payload)
                     return
                 allowed.append(method)
             if allowed:
