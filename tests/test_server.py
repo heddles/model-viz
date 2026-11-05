@@ -129,18 +129,72 @@ def test_non_finite_is_strict_json(tmp_path):
         t.join(5)
 
 
-def write_gguf(path, tensors=((("blk.0.weight"), [4, 3], 0),)):
-    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 0)
+def write_gguf(path, tensors=((("blk.0.weight"), [4, 3], 0),), arrays=None, kvs=b"", kv_count=0):
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), kv_count) + kvs
     off, blob = 0, b""
     for name, dims, dt in tensors:
         n = int(np.prod(dims))
-        data = np.arange(n, dtype="<f4").tobytes()
+        if arrays and name in arrays:
+            data = arrays[name].astype("<f4").tobytes()
+        else:
+            data = np.arange(n, dtype="<f4").tobytes()
         out += struct.pack("<Q", len(name)) + name.encode() + struct.pack("<I", len(dims))
         out += b"".join(struct.pack("<Q", d) for d in dims) + struct.pack("<IQ", dt, off)
         blob += data + b"\0" * (-len(data) % 32)
         off = len(blob)
     out += b"\0" * (-len(out) % 32) + blob
     path.write_bytes(out)
+
+
+def raw(url):
+    try:
+        with urllib.request.urlopen(url) as r:
+            return r.status, r.read(), r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers
+
+
+def test_gguf_end_to_end(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    rng = np.random.default_rng(0)
+    w = rng.normal(size=12).astype("<f4")
+    v = rng.normal(2, 3, size=10).astype("<f4")
+    kv = struct.pack("<Q", 12) + b"general.name" + struct.pack("<I", 8) + struct.pack("<Q", 4) + b"toy!"
+    write_gguf(d / "toy.gguf", [("blk.0.weight", [4, 3], 0), ("blk.0.bias", [10], 0)],
+               arrays={"blk.0.weight": w, "blk.0.bias": v}, kvs=kv, kv_count=1)
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    b = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        st, body, _ = req(b + "/api/models")
+        item = [m for m in body if m["id"] == "toy"][0]
+        assert st == 200 and item["format"] == "gguf" and "error" not in item
+        assert item["tensor_count"] == 2
+        st, rows, _ = req(b + "/api/models/toy/tensors")
+        assert st == 200 and len(rows) == 2
+        for row, (name, shape, arr) in zip(rows, [("blk.0.weight", [3, 4], w), ("blk.0.bias", [10], v)]):
+            a = arr.astype(np.float64)
+            assert row["name"] == name and row["shape"] == shape and row["dtype"] == "F32"
+            assert row["mean"] == pytest.approx(a.mean(), rel=1e-9)
+            assert row["std"] == pytest.approx(a.std(), rel=1e-9)
+        st, sh, _ = req(b + "/api/models/toy/shape")
+        assert st == 200
+        pts = {x["name"]: x["points"] for x in sh["tensors"]}
+        assert set(pts) == {"blk.0.weight", "blk.0.bias"}
+        for p in pts.values():
+            assert p and all(len(q) == 3 for q in p)
+        for name in pts:
+            st, data, h = raw(b + "/api/models/toy/render.png?tensor=" + name)
+            assert st == 200 and h.get_content_type() == "image/png"
+            assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        st, body, _ = req(b + "/api/models/toy/render.png?tensor=nope")
+        assert 400 <= st < 500 and "error" in body
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
 
 
 def test_gguf_listing_and_tensors(tmp_path):
