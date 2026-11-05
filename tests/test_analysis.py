@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 import urllib.error
 import urllib.request
@@ -37,6 +38,96 @@ def _get(url):
         return r.status, json.loads(r.read())
 
 
+def _get_h(url):
+    with urllib.request.urlopen(url) as r:
+        return r.status, json.loads(r.read()), r.headers
+
+
+def _serve(tmp_path):
+    srv = make_server(tmp_path, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, t, f"http://127.0.0.1:{srv.server_address[1]}/api/analysis/correlation"
+
+
+def _stop(srv, t):
+    srv.shutdown()
+    srv.server_close()
+    t.join(5)
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("[", "benchmarks.json is not valid JSON"),
+    ("[]", "benchmarks.json top level must be an object"),
+    ("big", "benchmarks.json too large"),
+    ("dir", "benchmarks.json unreadable"),
+])
+def test_file_problem_warns(tmp_path, caplog, kind, reason):
+    f = tmp_path / "benchmarks.json"
+    if kind == "big":
+        f.write_text(" " * 2_000_000 + "{}")
+    elif kind == "dir":
+        f.mkdir()
+    else:
+        f.write_text(kind)
+    caplog.set_level(logging.INFO)
+    srv, t, url = _serve(tmp_path)
+    try:
+        st, body, hd = _get_h(url)
+    finally:
+        _stop(srv, t)
+    assert st == 200 and body == []
+    assert hd["X-Benchmarks-Warning"] == reason
+    recs = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(recs) == 1
+    msg = recs[0].getMessage()
+    assert "benchmarks.json" in msg and reason in msg
+
+
+def test_missing_logs_info(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    srv, t, url = _serve(tmp_path)
+    try:
+        _get_h(url)
+    finally:
+        _stop(srv, t)
+    assert len(caplog.records) == 1 and "not found" in caplog.records[0].getMessage()
+
+
+def _models(tmp_path):
+    for k, sc in {"m3": 1.0, "m4": 2.0, "m5": 4.0}.items():
+        write_st(tmp_path / f"{k}.safetensors", [("a", np.array([-sc, sc, -sc, sc]))])
+
+
+def test_skipped_scores_one_warning(tmp_path, caplog):
+    _models(tmp_path)
+    (tmp_path / "benchmarks.json").write_text(
+        '{"m0":5,"m1":{"x":"a"},"m2":{"x":NaN},"m3":{"q":1},"m4":{"q":2},"m5":{"q":3}}')
+    caplog.set_level(logging.INFO)
+    srv, t, url = _serve(tmp_path)
+    try:
+        st, body, hd = _get_h(url)
+    finally:
+        _stop(srv, t)
+    assert st == 200 and body[0]["n"] == 3
+    assert hd.get("X-Benchmarks-Warning") is None
+    assert len(caplog.records) == 1 and caplog.records[0].levelno == logging.WARNING
+
+
+def test_valid_file_silent(tmp_path, caplog):
+    _models(tmp_path)
+    (tmp_path / "benchmarks.json").write_text('{"m3":{"q":1},"m4":{"q":2},"m5":{"q":3}}')
+    caplog.set_level(logging.DEBUG)
+    srv, t, url = _serve(tmp_path)
+    try:
+        st, body, hd = _get_h(url)
+    finally:
+        _stop(srv, t)
+    assert st == 200 and len(body) == 1
+    assert hd.get("X-Benchmarks-Warning") is None
+    assert [r for r in caplog.records if r.name.startswith("model_viz")] == []
+
+
 def test_endpoint(tmp_path):
     scales = {"m1": 1.0, "m2": 2.0, "m3": 4.0, "m4": 3.0}
     for k, s in scales.items():
@@ -60,9 +151,9 @@ def test_endpoint(tmp_path):
             urllib.request.urlopen(urllib.request.Request(base + "/api/analysis/correlation", method="POST"))
         assert e.value.code == 405
         (tmp_path / "benchmarks.json").unlink()
-        st, body = _get(base + "/api/analysis/correlation")
-        assert st == 200 and body["rows"] == []
-        assert "benchmarks.json" in body["reason"] and "missing" in body["reason"]
+        st, body, hd = _get_h(base + "/api/analysis/correlation")
+        assert st == 200 and body == []
+        assert hd["X-Benchmarks-Warning"] == "benchmarks.json not found"
     finally:
         srv.shutdown()
         srv.server_close()
