@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from model_viz.readers import MAX_HEADER_BYTES, read_safetensors
+from model_viz.readers import MAX_HEADER_BYTES, gguf_tensor_count, read_gguf, read_safetensors
 
 
 def write_st(path: Path, tensors: list[tuple[str, str, list[int], bytes]], header_override=None) -> Path:
@@ -128,3 +128,83 @@ def test_non_string_dtype(tmp_path, bad):
     )
     with pytest.raises(ValueError):
         list(read_safetensors(p))
+
+
+def _s(x: str) -> bytes:
+    return struct.pack("<Q", len(x)) + x.encode()
+
+
+def build_gguf(tensors, kvs=b"", kv_count=0, version=3, align=32):
+    """tensors: list of (name, dims_innermost_first, dtype_code, ndarray)."""
+    head = b"GGUF" + struct.pack("<IQQ", version, len(tensors), kv_count) + kvs
+    infos, blob = b"", b""
+    for name, dims, dt, arr in tensors:
+        data = arr.tobytes()
+        infos += _s(name) + struct.pack("<I", len(dims)) + b"".join(struct.pack("<Q", d) for d in dims)
+        infos += struct.pack("<IQ", dt, len(blob))
+        blob += data + b"\0" * (-len(data) % align)
+    head += infos
+    return head + b"\0" * (-len(head) % align) + blob
+
+
+def test_read_gguf_matches_numpy(tmp_path):
+    a = np.arange(12, dtype="<f4").reshape(3, 4)
+    b = np.array([0, 1.5, 0, -2], dtype="<f2")
+    kv = _s("general.alignment") + struct.pack("<II", 4, 32) + _s("arr") + struct.pack("<IIQ", 9, 4, 3) + bytes(12)
+    p = tmp_path / "m.gguf"
+    p.write_bytes(build_gguf([("a", [4, 3], 0, a), ("b", [4], 1, b)], kv, 2))
+    rows = list(read_gguf(p))
+    assert gguf_tensor_count(p) == 2
+    assert [r["name"] for r in rows] == ["a", "b"]
+    assert rows[0]["shape"] == [3, 4] and rows[0]["dtype"] == "F32" and rows[1]["dtype"] == "F16"
+    for r, arr in zip(rows, (a, b)):
+        v = arr.astype(np.float64)
+        assert r["mean"] == pytest.approx(v.mean())
+        assert r["std"] == pytest.approx(v.std())
+        assert r["l2_norm"] == pytest.approx(np.sqrt((v * v).sum()))
+        assert r["zero_fraction"] == pytest.approx((v == 0).mean())
+
+
+def _case(name):
+    a = np.zeros(4, dtype="<f4")
+    good = build_gguf([("a", [4], 0, a)])
+    if name == "magic":
+        return b"XXXX" + good[4:]
+    if name == "version":
+        return good[:4] + struct.pack("<I", 9) + good[8:]
+    if name == "trunc":
+        return good[:30]
+    if name == "trunc_data":
+        return good[:-20]
+    if name == "huge_count":
+        return good[:8] + struct.pack("<Q", 1 << 40) + good[16:]
+    if name == "huge_str":
+        return good[:24] + struct.pack("<Q", 1 << 50) + good[32:]
+    if name == "dims":
+        return build_gguf([("a", [1] * 5, 0, a[:1])])
+    if name == "dtype":
+        return build_gguf([("a", [4], 2, a)])
+    if name == "offset_eof":
+        g = bytearray(good)
+        i = good.index(b"a") + 1 + 4 + 8 + 4
+        g[i : i + 8] = struct.pack("<Q", 1 << 20)
+        return bytes(g)
+    if name == "size_mismatch":
+        return build_gguf([("a", [100], 0, a)])
+    if name == "overlap":
+        two = build_gguf([("a", [4], 0, a), ("b", [4], 0, a)])
+        g = bytearray(two)
+        i = two.rindex(b"b") + 1 + 4 + 8 + 4
+        g[i : i + 8] = struct.pack("<Q", 0)
+        return bytes(g)
+    raise AssertionError(name)
+
+
+@pytest.mark.parametrize(
+    "name", ["magic", "version", "trunc", "trunc_data", "huge_count", "huge_str", "dims", "dtype", "offset_eof", "size_mismatch", "overlap"]
+)
+def test_gguf_corrupt(tmp_path, name):
+    p = tmp_path / "c.gguf"
+    p.write_bytes(_case(name))
+    with pytest.raises(ValueError):
+        list(read_gguf(p))

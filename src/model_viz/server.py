@@ -11,28 +11,35 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from model_viz.readers import read_safetensors, safetensors_tensor_count
+from model_viz.readers import (
+    gguf_tensor_count,
+    read_gguf,
+    read_safetensors,
+    safetensors_tensor_count,
+)
 
 
 def list_models(models_dir: Path) -> list[Path]:
-    """Sorted regular *.safetensors files directly inside models_dir (no symlinks)."""
+    """Sorted regular *.safetensors / *.gguf files directly inside models_dir (no symlinks)."""
     out = []
     try:
         entries = sorted(Path(models_dir).iterdir())
     except OSError:
         return []
     for p in entries:
-        if p.suffix == ".safetensors" and p.is_file() and not p.is_symlink():
+        if p.suffix in (".safetensors", ".gguf") and p.is_file() and not p.is_symlink():
             out.append(p)
     return out
 
 
 def resolve(models_dir: Path, model_id: str) -> Path | None:
-    """Find a listed file by stem; the id is never used to build a path."""
-    for p in list_models(models_dir):
-        if p.stem == model_id:
-            return p
-    return None
+    """Find a listed file by stem; the id is never used to build a path.
+
+    If both formats share a stem, safetensors wins (listing order is by name).
+    """
+    matches = [p for p in list_models(models_dir) if p.stem == model_id]
+    matches.sort(key=lambda p: p.suffix != ".safetensors")
+    return matches[0] if matches else None
 
 
 class ApiError(Exception):
@@ -45,9 +52,10 @@ class ApiError(Exception):
 def h_models(handler: "Handler", m: re.Match) -> tuple[int, object]:
     result = []
     for p in list_models(handler.server.models_dir):
-        item: dict[str, object] = {"id": p.stem, "format": "safetensors"}
+        gguf = p.suffix == ".gguf"
+        item: dict[str, object] = {"id": p.stem, "format": "gguf" if gguf else "safetensors"}
         try:
-            item["tensor_count"] = safetensors_tensor_count(p)
+            item["tensor_count"] = (gguf_tensor_count if gguf else safetensors_tensor_count)(p)
         except (ValueError, OSError) as exc:
             item["error"] = str(exc)
         result.append(item)
@@ -59,7 +67,7 @@ def h_tensors(handler: "Handler", m: re.Match) -> tuple[int, object]:
     if path is None:
         raise ApiError(404, "unknown model")
     try:
-        rows = list(read_safetensors(path))  # fully computed before any byte is sent
+        rows = list((read_gguf if path.suffix == ".gguf" else read_safetensors)(path))  # fully computed before any byte is sent
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
     return 200, rows

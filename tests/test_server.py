@@ -56,7 +56,8 @@ def test_list(base):
     st, body, _ = req(base + "/api/models")
     assert st == 200
     by = {m["id"]: m for m in body}
-    assert set(by) == {"good", "bad"}
+    assert set(by) == {"good", "bad", "g1"}
+    assert "error" in by["g1"] and by["g1"]["format"] == "gguf"
     assert by["good"] == {"id": "good", "format": "safetensors", "tensor_count": 2}
     assert "error" in by["bad"]
 
@@ -110,6 +111,50 @@ def test_non_finite_is_strict_json(tmp_path):
         assert "NaN" not in raw and "Infinity" not in raw
         row = json.loads(raw, parse_constant=lambda c: pytest.fail(c))[0]
         assert row["mean"] is None and row["std"] is None and row["l2_norm"] is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
+
+
+def write_gguf(path, tensors=((("blk.0.weight"), [4, 3], 0),)):
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 0)
+    off, blob = 0, b""
+    for name, dims, dt in tensors:
+        n = int(np.prod(dims))
+        data = np.arange(n, dtype="<f4").tobytes()
+        out += struct.pack("<Q", len(name)) + name.encode() + struct.pack("<I", len(dims))
+        out += b"".join(struct.pack("<Q", d) for d in dims) + struct.pack("<IQ", dt, off)
+        blob += data + b"\0" * (-len(data) % 32)
+        off = len(blob)
+    out += b"\0" * (-len(out) % 32) + blob
+    path.write_bytes(out)
+
+
+def test_gguf_listing_and_tensors(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    write_gguf(d / "g1.gguf")
+    full = (d / "g1.gguf").read_bytes()
+    (d / "trunc.gguf").write_bytes(full[:-40])
+    write_st(d / "g1.safetensors", [("s", A)])
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    b = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        _, body, _ = req(b + "/api/models")
+        by = [(m["id"], m["format"]) for m in body]
+        assert ("g1", "gguf") in by and ("g1", "safetensors") in by
+        assert any(m["id"] == "trunc" and "error" in m for m in body)
+        st, _, _ = req(b + "/api/models/trunc/tensors")
+        assert st == 422
+        st, rows, _ = req(b + "/api/models/g1/tensors")
+        assert st == 200 and rows[0]["name"] == "s"  # safetensors wins on shared stem
+        (d / "g1.safetensors").unlink()
+        st, rows, _ = req(b + "/api/models/g1/tensors")
+        assert st == 200 and rows[0]["shape"] == [3, 4]
+        assert req(b + "/api/models")[0] == 200
     finally:
         srv.shutdown()
         srv.server_close()

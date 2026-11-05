@@ -1,4 +1,4 @@
-"""Streaming readers for untrusted model files (safetensors only; never pickle)."""
+"""Streaming readers for untrusted model files (safetensors and GGUF; never pickle)."""
 
 from __future__ import annotations
 
@@ -59,6 +59,19 @@ def _decode(raw: bytes, dtype: str) -> np.ndarray:
         bits = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16
         return bits.view(np.float32)
     return np.frombuffer(raw, dtype=np_dtype)
+
+
+def _stats(name: str, dtype: str, shape: tuple[int, ...], raw: bytes) -> dict[str, Any]:
+    values = _decode(raw, dtype).astype(np.float64)
+    n = values.size
+    if n == 0:
+        mean = std = norm = zero = 0.0
+    else:
+        mean = float(values.mean())
+        std = float(values.std())
+        norm = float(np.sqrt(np.sum(values * values)))
+        zero = float(np.count_nonzero(values == 0) / n)
+    return TensorStats(name, dtype, shape, mean, std, norm, zero).to_dict()
 
 
 def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], int, int]]:
@@ -133,21 +146,166 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
             raw = f.read(end - start)
             if len(raw) != end - start:
                 raise ValueError(f"tensor {name!r}: truncated data")
-            values = _decode(raw, dtype).astype(np.float64)
-            del raw
-            n = values.size
-            if n == 0:
-                mean = std = norm = zero = 0.0
-            else:
-                mean = float(values.mean())
-                std = float(values.std())
-                norm = float(np.sqrt(np.sum(values * values)))
-                zero = float(np.count_nonzero(values == 0) / n)
-            del values
-            yield TensorStats(name, dtype, shape, mean, std, norm, zero).to_dict()
+            yield _stats(name, dtype, shape, raw)
 
 
 def safetensors_tensor_count(path: str | os.PathLike[str]) -> int:
     """Count tensors from the header only; reads no tensor data. Raises ValueError/OSError."""
     with Path(path).open("rb") as f:
         return len(_parse_header(f, os.fstat(f.fileno()).st_size))
+
+
+GGUF_MAX_COUNT = 1 << 20  # tensors / metadata KVs / array items
+GGUF_MAX_STR = 1 << 20
+GGUF_MAX_DIMS = 4
+_GGUF_MAX_ELEMS = 1 << 40
+_GGUF_DTYPES = {0: "F32", 1: "F16"}
+# scalar KV value type -> struct format / width
+_GGUF_SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+
+class _GgufBuf:
+    def __init__(self, f, size: int):
+        self.f = f
+        self.size = size
+
+    def remaining(self) -> int:
+        return self.size - self.f.tell()
+
+    def take(self, n: int) -> bytes:
+        if n < 0 or n > self.remaining():
+            raise ValueError("GGUF file truncated or length exceeds file size")
+        data = self.f.read(n)
+        if len(data) != n:
+            raise ValueError("GGUF file truncated")
+        return data
+
+    def skip(self, n: int) -> None:
+        if n < 0 or n > self.remaining():
+            raise ValueError("GGUF file truncated or length exceeds file size")
+        self.f.seek(n, os.SEEK_CUR)
+
+    def u32(self) -> int:
+        return struct.unpack("<I", self.take(4))[0]
+
+    def u64(self) -> int:
+        return struct.unpack("<Q", self.take(8))[0]
+
+    def string(self) -> str:
+        n = self.u64()
+        if n > GGUF_MAX_STR:
+            raise ValueError(f"GGUF string length {n} exceeds limit")
+        try:
+            return self.take(n).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("GGUF string is not valid UTF-8") from exc
+
+
+def _gguf_skip_value(b: _GgufBuf, vtype: int, depth: int) -> None:
+    if vtype in _GGUF_SCALAR:
+        b.skip(_GGUF_SCALAR[vtype])
+    elif vtype == 8:
+        b.string()
+    elif vtype == 9:
+        if depth >= 1:
+            raise ValueError("GGUF nested arrays are not supported")
+        et = b.u32()
+        n = b.u64()
+        if n > GGUF_MAX_COUNT:
+            raise ValueError(f"GGUF array length {n} exceeds limit")
+        if et in _GGUF_SCALAR:
+            b.skip(n * _GGUF_SCALAR[et])
+        elif et in (8, 9):
+            for _ in range(n):
+                _gguf_skip_value(b, et, depth + 1)
+        else:
+            raise ValueError(f"unknown GGUF value type {et}")
+    else:
+        raise ValueError(f"unknown GGUF value type {vtype}")
+
+
+def _parse_gguf(f, size: int):
+    """Return (entries, data_base); entries are (name, dtype, shape, offset, nbytes) in file order."""
+    b = _GgufBuf(f, size)
+    if b.take(4) != b"GGUF":
+        raise ValueError("bad GGUF magic")
+    version = b.u32()
+    if version not in (2, 3):
+        raise ValueError(f"unsupported GGUF version {version}")
+    tensor_count = b.u64()
+    kv_count = b.u64()
+    for what, c in (("tensor", tensor_count), ("metadata", kv_count)):
+        if c > GGUF_MAX_COUNT or c > b.remaining():
+            raise ValueError(f"GGUF {what} count {c} is implausible")
+    align = 32
+    for _ in range(kv_count):
+        key = b.string()
+        vtype = b.u32()
+        if key == "general.alignment":
+            if vtype not in (4, 10):
+                raise ValueError("general.alignment must be u32 or u64")
+            align = b.u32() if vtype == 4 else b.u64()
+            if align <= 0 or align & (align - 1):
+                raise ValueError("general.alignment must be a positive power of 2")
+        else:
+            _gguf_skip_value(b, vtype, 0)
+    infos = []
+    for _ in range(tensor_count):
+        name = b.string()
+        n_dims = b.u32()
+        if not 1 <= n_dims <= GGUF_MAX_DIMS:
+            raise ValueError(f"tensor {name!r}: n_dims {n_dims} out of range")
+        dims = [b.u64() for _ in range(n_dims)]
+        dt = b.u32()
+        offset = b.u64()
+        if dt not in _GGUF_DTYPES:
+            raise ValueError(f"unsupported GGUF dtype {dt} (only F32/F16)")
+        infos.append((name, _GGUF_DTYPES[dt], dims, offset))
+    data_base = -(-b.f.tell() // align) * align
+    if data_base > size:
+        raise ValueError("GGUF data section starts past end of file")
+    entries = []
+    for name, dtype, dims, offset in infos:
+        elems = 1
+        for d in dims:
+            elems *= d
+            if elems > _GGUF_MAX_ELEMS:
+                raise ValueError(f"tensor {name!r}: element count too large")
+        nbytes = elems * _DTYPES[dtype][0]
+        if offset % align:
+            raise ValueError(f"tensor {name!r}: offset {offset} not aligned to {align}")
+        if data_base + offset + nbytes > size:
+            raise ValueError(f"tensor {name!r}: data extends past end of file")
+        # GGUF dims are innermost-first; reverse to row-major (numpy-style) order.
+        entries.append((name, dtype, tuple(reversed(dims)), offset, nbytes))
+    prev_end = 0
+    for name, _, _, off, nb in sorted(entries, key=lambda e: (e[3], e[4])):
+        if off < prev_end and nb > 0:
+            raise ValueError(f"tensor {name!r}: data overlaps another tensor")
+        prev_end = max(prev_end, off + nb)
+    return entries, data_base
+
+
+def read_gguf(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
+    """Yield per-tensor statistics in file order, one tensor at a time.
+
+    Same dict as read_safetensors. Shapes are reversed from GGUF's
+    innermost-first order into row-major order. Only F32 and F16 tensors are
+    supported; any other dtype, and any malformed file, raises ValueError.
+    """
+    with Path(path).open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        entries, base = _parse_gguf(f, size)
+        for name, dtype, shape, off, nbytes in entries:
+            f.seek(base + off)
+            raw = f.read(nbytes)
+            if len(raw) != nbytes:
+                raise ValueError(f"tensor {name!r}: truncated data")
+            yield _stats(name, dtype, shape, raw)
+            del raw
+
+
+def gguf_tensor_count(path: str | os.PathLike[str]) -> int:
+    """Count tensors from the header only. Raises ValueError/OSError."""
+    with Path(path).open("rb") as f:
+        return len(_parse_gguf(f, os.fstat(f.fileno()).st_size)[0])
