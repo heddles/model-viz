@@ -78,7 +78,7 @@ def test_load_benchmarks_huge_int_ignored(tmp_path):
 def test_endpoint_nan_model(tmp_path):
     for k, sc in {"m1": 1.0, "m2": 2.0, "m3": 4.0}.items():
         write_st(tmp_path / f"{k}.safetensors", [("a", np.array([-sc, sc, -sc, sc])), ("b", np.array([0, 2 * sc]))])
-    write_st(tmp_path / "nan.safetensors", [("a", np.array([np.nan, 1.0, 2.0, 3.0])), ("b", np.array([0.0, 1.0]))])
+    write_st(tmp_path / "nan.safetensors", [("a", np.array([np.nan, np.nan, np.inf, np.nan])), ("b", np.array([np.nan, np.nan]))])
     scores = {"m1": {"q": 10}, "m2": {"q": 20}, "m3": {"q": 40}, "nan": {"q": 5}}
     (tmp_path / "benchmarks.json").write_text(json.dumps(scores))
     srv = make_server(tmp_path, 0)

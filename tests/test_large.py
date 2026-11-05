@@ -152,9 +152,9 @@ def _golden_file(tmp_path):
 
 
 GOLD_STATS = [
-    {"name": "a", "dtype": "F32", "shape": [1000], "mean": -0.06526763338292949, "std": 0.8683543461124403, "l2_norm": 27.53723178498108, "zero_fraction": 0.143},
-    {"name": "b", "dtype": "F16", "shape": [500], "mean": -0.0227459192276001, "std": 1.0540539993884073, "l2_norm": 23.574851117962606, "zero_fraction": 0.0},
-    {"name": "c", "dtype": "BF16", "shape": [300], "mean": -0.04693351745605469, "std": 1.015520687222412, "l2_norm": 17.60810910834106, "zero_fraction": 0.0},
+    {"name": "a", "dtype": "F32", "shape": [1000], "mean": -0.06526763338292949, "std": 0.8683543461124403, "l2_norm": 27.53723178498108, "zero_fraction": 0.143, "nonfinite_count": 0},
+    {"name": "b", "dtype": "F16", "shape": [500], "mean": -0.0227459192276001, "std": 1.0540539993884073, "l2_norm": 23.574851117962606, "zero_fraction": 0.0, "nonfinite_count": 0},
+    {"name": "c", "dtype": "BF16", "shape": [300], "mean": -0.04693351745605469, "std": 1.015520687222412, "l2_norm": 17.60810910834106, "zero_fraction": 0.0, "nonfinite_count": 0},
 ]
 GOLD_HASHES = {
     "a": ("e8043bbabce317055acb29d9bab7a1791ca0cef5c5a105cdffb4ed2257779b19", "b9f72410c5894c5d8e35f98aed455c6037d01ea7afdbbebf47fbe8d342cdefef"),
