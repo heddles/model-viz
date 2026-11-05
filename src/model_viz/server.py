@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -67,12 +70,51 @@ def h_models(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, result
 
 
+STATS_CACHE_SIZE = 8
+
+
+class StatsCache:
+    """Bounded in-memory LRU of stats rows keyed by (resolved path, mtime_ns, size)."""
+
+    def __init__(self, maxsize: int = STATS_CACHE_SIZE) -> None:
+        self.maxsize = maxsize
+        self._lock = threading.Lock()
+        self._d: OrderedDict = OrderedDict()
+
+    def get(self, key):
+        with self._lock:
+            rows = self._d.get(key)
+            if rows is not None:
+                self._d.move_to_end(key)
+            return rows
+
+    def put(self, key, rows) -> None:
+        with self._lock:
+            for k in [k for k in self._d if k[0] == key[0] and k != key]:
+                del self._d[k]
+            self._d[key] = rows
+            self._d.move_to_end(key)
+            while len(self._d) > self.maxsize:
+                self._d.popitem(last=False)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._d)
+
+
 def h_tensors(handler: "Handler", m: re.Match) -> tuple[int, object]:
     path = resolve(handler.server.models_dir, unquote(m.group(1)))
     if path is None:
         raise ApiError(404, "unknown model")
+    reader = read_gguf if path.suffix == ".gguf" else read_safetensors
+    cache = handler.server.stats_cache
     try:
-        rows = list((read_gguf if path.suffix == ".gguf" else read_safetensors)(path))  # fully computed before any byte is sent
+        st = path.stat()  # signature taken before reading
+        key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+        rows = cache.get(key)
+        if rows is None:
+            rows = list(reader(path))  # fully computed before any byte is sent
+            cache.put(key, rows)
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
     return 200, rows
@@ -200,6 +242,7 @@ class Handler(BaseHTTPRequestHandler):
 def make_server(models_dir: Path, port: int = 0) -> ThreadingHTTPServer:
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.models_dir = Path(models_dir)
+    srv.stats_cache = StatsCache()
     return srv
 
 
