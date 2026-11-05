@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from model_viz.analysis import correlations, load_benchmarks
 from model_viz.readers import (
     gguf_tensor_count,
     read_gguf,
@@ -73,10 +74,16 @@ def h_tensors(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, rows
 
 
+def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    d = handler.server.models_dir
+    return 200, correlations(list_models(d), load_benchmarks(d))
+
+
 # (method, path regex, handler). Later outcomes append rows.
 ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models$"), h_models),
     ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
+    ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
 ]
 
 
