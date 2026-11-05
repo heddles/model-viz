@@ -13,15 +13,21 @@ MAX_POINTS = 256
 BIG = 1e30
 
 
-def tensor_points(shape: tuple[int, ...], values: np.ndarray) -> list[list[float]]:
+def tensor_points(shape: tuple[int, ...], values: Any) -> list[list[float]]:
     """Up to MAX_POINTS finite [x, y, z] points; x,y in [0,1], z in [-1,1]."""
-    v = np.asarray(values).astype(np.float64).ravel()
-    n = v.size
+    if not hasattr(values, "take"):
+        values = np.asarray(values)
+    if isinstance(values, np.ndarray):
+        values = values.reshape(-1)  # a view for contiguous arrays; fancy indexing copies only idx
+        gather = values.__getitem__
+    else:
+        gather = values.take
+    n = int(values.size)
     if n == 0:
         return [[0.0, 0.0, 0.0]]
     k = min(n, MAX_POINTS)
     idx = np.linspace(0, n - 1, k).astype(np.int64)
-    s_vals = np.clip(np.nan_to_num(v[idx], nan=0.0, posinf=BIG, neginf=-BIG), -BIG, BIG)
+    s_vals = np.clip(np.nan_to_num(np.asarray(gather(idx)).astype(np.float64), nan=0.0, posinf=BIG, neginf=-BIG), -BIG, BIG)
     z = np.sign(s_vals) * np.log1p(np.abs(s_vals)) / np.log1p(BIG)  # absolute magnitude
     rows = shape[0] if shape and shape[0] > 0 else 1
     cols = max(n // rows, 1)
