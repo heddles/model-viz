@@ -1,0 +1,82 @@
+import json
+import struct
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from model_viz.readers import MAX_HEADER_BYTES, read_safetensors
+
+
+def write_st(path: Path, tensors: list[tuple[str, str, list[int], bytes]], header_override=None) -> Path:
+    header: dict = {"__metadata__": {"format": "pt"}}
+    blob = b""
+    for name, dtype, shape, data in tensors:
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [len(blob), len(blob) + len(data)]}
+        blob += data
+    if header_override:
+        header_override(header)
+    hb = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(hb)) + hb + blob)
+    return path
+
+
+def test_statistics_and_order(tmp_path):
+    a = np.array([[1, 0], [0, 3]], dtype="<f4")
+    b = np.array([1, 2, 3, 4], dtype="<f2")
+    c = np.array([-2, 0, 2], dtype="i1")
+    bf = (np.array([1.0, 2.0], dtype="<f4").view("<u4") >> 16).astype("<u2")
+    p = write_st(tmp_path / "m.safetensors", [
+        ("z", "F32", [2, 2], a.tobytes()),
+        ("a", "F16", [4], b.tobytes()),
+        ("m", "I8", [3], c.tobytes()),
+        ("bf", "BF16", [2], bf.tobytes()),
+    ])
+    recs = list(read_safetensors(p))
+    assert [r.name for r in recs] == ["z", "a", "m", "bf"]
+    z = recs[0]
+    assert z.dtype == "F32" and z.shape == (2, 2)
+    assert z.mean == pytest.approx(1.0)
+    assert z.std == pytest.approx(a.std())
+    assert z.l2_norm == pytest.approx(np.sqrt(10))
+    assert z.zero_fraction == 0.5
+    assert recs[1].mean == pytest.approx(2.5)
+    assert recs[2].zero_fraction == pytest.approx(1 / 3)
+    assert recs[3].mean == pytest.approx(1.5)
+
+
+def test_malformed_header(tmp_path):
+    p = tmp_path / "bad.safetensors"
+    p.write_bytes(struct.pack("<Q", 5) + b"{nope")
+    with pytest.raises(ValueError, match="JSON"):
+        list(read_safetensors(p))
+
+
+def test_header_too_large(tmp_path):
+    p = tmp_path / "big.safetensors"
+    p.write_bytes(struct.pack("<Q", MAX_HEADER_BYTES + 1) + b"{}")
+    with pytest.raises(ValueError, match="exceeds"):
+        list(read_safetensors(p))
+
+
+def test_out_of_range_offsets(tmp_path):
+    def bump(h):
+        h["t"]["data_offsets"] = [0, 400]
+    p = write_st(tmp_path / "o.safetensors", [("t", "F32", [2], b"\0" * 8)], bump)
+    with pytest.raises(ValueError, match="outside"):
+        list(read_safetensors(p))
+
+
+def test_overlapping_offsets(tmp_path):
+    def overlap(h):
+        h["u"]["data_offsets"] = [4, 12]
+    p = write_st(tmp_path / "v.safetensors", [
+        ("t", "F32", [2], b"\0" * 8), ("u", "F32", [2], b"\0" * 8)], overlap)
+    with pytest.raises(ValueError, match="overlap"):
+        list(read_safetensors(p))
+
+
+def test_unsupported_dtype(tmp_path):
+    p = write_st(tmp_path / "d.safetensors", [("t", "F8_E4M3", [2], b"\0\0")])
+    with pytest.raises(ValueError, match="F8_E4M3"):
+        list(read_safetensors(p))

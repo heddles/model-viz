@@ -7,7 +7,7 @@ name = "model-viz"
 version = "0.0.1"
 description = "Visualize the shape of AI models from their model files and relate shape to capability"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["numpy>=1.26"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
