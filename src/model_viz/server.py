@@ -1,0 +1,135 @@
+"""Tiny stdlib HTTP server exposing model statistics as JSON."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from model_viz.readers import read_safetensors, safetensors_tensor_count
+
+
+def list_models(models_dir: Path) -> list[Path]:
+    """Sorted regular *.safetensors files directly inside models_dir (no symlinks)."""
+    out = []
+    try:
+        entries = sorted(Path(models_dir).iterdir())
+    except OSError:
+        return []
+    for p in entries:
+        if p.suffix == ".safetensors" and p.is_file() and not p.is_symlink():
+            out.append(p)
+    return out
+
+
+def resolve(models_dir: Path, model_id: str) -> Path | None:
+    """Find a listed file by stem; the id is never used to build a path."""
+    for p in list_models(models_dir):
+        if p.stem == model_id:
+            return p
+    return None
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, msg: str):
+        super().__init__(msg)
+        self.status = status
+        self.msg = msg
+
+
+def h_models(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    result = []
+    for p in list_models(handler.server.models_dir):
+        item: dict[str, object] = {"id": p.stem, "format": "safetensors"}
+        try:
+            item["tensor_count"] = safetensors_tensor_count(p)
+        except (ValueError, OSError) as exc:
+            item["error"] = str(exc)
+        result.append(item)
+    return 200, result
+
+
+def h_tensors(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    path = resolve(handler.server.models_dir, unquote(m.group(1)))
+    if path is None:
+        raise ApiError(404, "unknown model")
+    try:
+        rows = list(read_safetensors(path))  # fully computed before any byte is sent
+    except (ValueError, OSError) as exc:
+        raise ApiError(422, f"cannot read model: {exc}") from exc
+    return 200, rows
+
+
+# (method, path regex, handler). Later outcomes append rows.
+ROUTES: list[tuple[str, re.Pattern, Callable]] = [
+    ("GET", re.compile(r"^/api/models$"), h_models),
+    ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
+]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, status: int, payload: object, headers: dict | None = None) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _dispatch(self) -> None:
+        path = urlsplit(self.path).path
+        allowed = []
+        try:
+            for method, rx, fn in ROUTES:
+                m = rx.match(path)
+                if not m:
+                    continue
+                if method == self.command:
+                    status, payload = fn(self, m)
+                    self._send(status, payload)
+                    return
+                allowed.append(method)
+            if allowed:
+                raise ApiError(405, "method not allowed")
+            raise ApiError(404, "not found")
+        except ApiError as e:
+            hdr = {"Allow": ", ".join(sorted(set(allowed)))} if e.status == 405 else None
+            self._send(e.status, {"error": e.msg}, hdr)
+        except Exception:  # keep serving
+            self._send(500, {"error": "internal error"})
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _dispatch
+
+    def log_message(self, format, *args):  # noqa: A002
+        pass
+
+
+def make_server(models_dir: Path, port: int = 0) -> ThreadingHTTPServer:
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv.models_dir = Path(models_dir)
+    return srv
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(prog="model_viz.server")
+    ap.add_argument("--models-dir", required=True, type=Path)
+    ap.add_argument("--port", type=int, default=8000)
+    args = ap.parse_args(argv)
+    srv = make_server(args.models_dir, args.port)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

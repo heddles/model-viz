@@ -1,0 +1,96 @@
+import json
+import math
+import struct
+import threading
+import urllib.error
+import urllib.request
+
+import numpy as np
+import pytest
+
+from model_viz.server import make_server
+
+
+def write_st(path, tensors):
+    header, blobs, off = {}, [], 0
+    for name, arr in tensors:
+        raw = np.asarray(arr, dtype="<f4").tobytes()
+        header[name] = {"dtype": "F32", "shape": list(np.shape(arr)), "data_offsets": [off, off + len(raw)]}
+        blobs.append(raw)
+        off += len(raw)
+    h = json.dumps(header).encode()
+    path.write_bytes(struct.pack("<Q", len(h)) + h + b"".join(blobs))
+
+
+A = [1.0, 2.0, 0.0, 5.0]
+B = [[0.5, -0.5, 0.0], [3.0, 3.0, 1.0]]
+
+
+@pytest.fixture
+def base(tmp_path):
+    d = tmp_path / "models"
+    d.mkdir()
+    write_st(d / "good.safetensors", [("b", B), ("a", A)])
+    (d / "bad.safetensors").write_bytes(struct.pack("<Q", 1 << 60) + b"{}")
+    (d / "g1.gguf").write_bytes(b"GGUF")
+    (d / "benchmarks.json").write_text("{}")
+    (tmp_path / "x.safetensors").write_bytes(b"secret")
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+    t.join(5)
+
+
+def req(url, method="GET"):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method=method)) as r:
+            return r.status, json.loads(r.read()), r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read()), e.headers
+
+
+def test_list(base):
+    st, body, _ = req(base + "/api/models")
+    assert st == 200
+    by = {m["id"]: m for m in body}
+    assert set(by) == {"good", "bad"}
+    assert by["good"] == {"id": "good", "format": "safetensors", "tensor_count": 2}
+    assert "error" in by["bad"]
+
+
+def test_tensors(base):
+    st, rows, _ = req(base + "/api/models/good/tensors")
+    assert st == 200
+    assert [r["name"] for r in rows] == ["b", "a"]
+    for r, vals in zip(rows, [np.ravel(B), np.array(A)]):
+        assert r["dtype"] == "F32"
+        assert math.isclose(r["mean"], vals.mean())
+        assert math.isclose(r["std"], vals.std())
+        assert math.isclose(r["l2_norm"], math.sqrt((vals**2).sum()))
+        assert math.isclose(r["zero_fraction"], (vals == 0).mean())
+    assert rows[0]["shape"] == [2, 3]
+
+
+def test_errors_and_recovery(base):
+    st, body, _ = req(base + "/api/models/nope/tensors")
+    assert st == 404 and "error" in body
+    st, body, _ = req(base + "/api/models/bad/tensors")
+    assert st in (400, 422) and "error" in body
+    assert req(base + "/api/models/good/tensors")[0] == 200
+
+
+@pytest.mark.parametrize("mid", ["..%2fx", "../x", "%2e%2e%2fx", "a%5cb", "..", "good%2f..%2fgood", "x"])
+def test_bad_ids(base, mid):
+    st, body, _ = req(base + f"/api/models/{mid}/tensors")
+    assert 400 <= st < 500 and "error" in body
+
+
+def test_paths_methods(base):
+    assert req(base + "/nothing")[0] == 404
+    assert req(base + "/api/models?x=1")[0] == 200
+    st, _, h = req(base + "/api/models", "POST")
+    assert st == 405 and "GET" in h["Allow"]
+    assert req(base + "/api/models/good/tensors", "DELETE")[0] == 405
