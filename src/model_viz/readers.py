@@ -29,7 +29,10 @@ class TensorStats:
     """Per-tensor statistics, computed in float64.
 
     ``std`` is the population standard deviation (ddof=0). ``l2_norm`` is
-    sqrt(sum(x**2)); ``zero_fraction`` is zero elements / element count.
+    sqrt(sum(x**2)); ``zero_fraction`` is zero elements / total element count
+    (non-finite values stay in the denominator). mean, std and l2_norm cover
+    finite values only (NaN if none are finite; the server emits null).
+    ``nonfinite_count`` is the NaN plus +-inf count.
     """
 
     name: str
@@ -39,6 +42,7 @@ class TensorStats:
     std: float
     l2_norm: float
     zero_fraction: float
+    nonfinite_count: int
 
     def to_dict(self) -> dict[str, object]:
         """JSON-friendly form (shape as a list)."""
@@ -50,6 +54,7 @@ class TensorStats:
             "std": self.std,
             "l2_norm": self.l2_norm,
             "zero_fraction": self.zero_fraction,
+            "nonfinite_count": self.nonfinite_count,
         }
 
 
@@ -82,30 +87,46 @@ def _stats_array(name: str, dtype: str, shape: tuple[int, ...], storage: np.ndar
     computed chunk-wise in two passes, so results may differ from a one-shot
     computation in the last digits; smaller ones use the one-shot formulas."""
     n = int(storage.size)
+    bad = 0
     if n == 0:
         mean = std = norm = zero = 0.0
     elif n <= STATS_CHUNK:
         values = _to_f64(storage, dtype)
-        mean = float(values.mean())
-        std = float(values.std())
-        norm = float(np.sqrt(np.sum(values * values)))
+        fin = np.isfinite(values)
+        k = int(fin.sum())
+        bad = n - k
+        f = values if k == n else values[fin]
+        if k == 0:
+            mean = std = norm = math.nan
+        else:
+            mean = float(f.mean())
+            std = float(f.std())
+            norm = float(np.sqrt(np.sum(f * f)))
         zero = float(np.count_nonzero(values == 0) / n)
     else:
         total = sumsq = 0.0
-        zeros = 0
+        zeros = k = 0
         for i in range(0, n, STATS_CHUNK):
             c = _to_f64(storage[i : i + STATS_CHUNK], dtype)
-            total += float(c.sum())
-            sumsq += float(np.dot(c, c))
+            cf = c[np.isfinite(c)]
+            k += int(cf.size)
+            total += float(cf.sum())
+            sumsq += float(np.dot(cf, cf))
             zeros += int(np.count_nonzero(c == 0))
-        m = total / n
-        m2 = 0.0
-        for i in range(0, n, STATS_CHUNK):
-            c = _to_f64(storage[i : i + STATS_CHUNK], dtype)
-            m2 += float(np.square(c - m).sum())
-        mean, std = m, math.sqrt(m2 / n)
-        norm, zero = math.sqrt(sumsq), zeros / n
-    return TensorStats(name, dtype, shape, mean, std, norm, zero).to_dict()
+        bad = n - k
+        zero = zeros / n
+        if k == 0:
+            mean = std = norm = math.nan
+        else:
+            m = total / k
+            m2 = 0.0
+            for i in range(0, n, STATS_CHUNK):
+                c = _to_f64(storage[i : i + STATS_CHUNK], dtype)
+                cf = c[np.isfinite(c)]
+                m2 += float(np.square(cf - m).sum())
+            mean, std = m, math.sqrt(m2 / k)
+            norm = math.sqrt(sumsq)
+    return TensorStats(name, dtype, shape, mean, std, norm, zero, bad).to_dict()
 
 
 def _stats(name: str, dtype: str, shape: tuple[int, ...], raw: bytes) -> dict[str, Any]:
