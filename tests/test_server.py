@@ -94,3 +94,23 @@ def test_paths_methods(base):
     st, _, h = req(base + "/api/models", "POST")
     assert st == 405 and "GET" in h["Allow"]
     assert req(base + "/api/models/good/tensors", "DELETE")[0] == 405
+
+
+def test_non_finite_is_strict_json(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    write_st(d / "nan.safetensors", [("t", [float("nan"), float("inf")])])
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/api/models/nan/tensors"
+        with urllib.request.urlopen(url) as r:
+            raw = r.read().decode()
+        assert "NaN" not in raw and "Infinity" not in raw
+        row = json.loads(raw, parse_constant=lambda c: pytest.fail(c))[0]
+        assert row["mean"] is None and row["std"] is None and row["l2_norm"] is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)

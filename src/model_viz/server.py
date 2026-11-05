@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -71,9 +72,20 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
 ]
 
 
+def _finite(obj):
+    """Replace non-finite floats with None so the output is strict JSON."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_finite(v) for v in obj]
+    return obj
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, status: int, payload: object, headers: dict | None = None) -> None:
-        body = json.dumps(payload).encode()
+        body = json.dumps(_finite(payload), allow_nan=False).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
