@@ -11,13 +11,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from model_viz.viewer import render_index
+from model_viz.analysis import correlations, load_benchmarks
 from model_viz.readers import (
     gguf_tensor_count,
     read_gguf,
     read_safetensors,
     safetensors_tensor_count,
 )
+from model_viz.viewer import render_index
 
 
 def list_models(models_dir: Path) -> list[Path]:
@@ -82,12 +83,18 @@ def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
     ids = list(dict.fromkeys(p.stem for p in list_models(handler.server.models_dir)))
     return 200, HtmlBody(render_index(ids))
 
+def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    d = handler.server.models_dir
+    return 200, correlations(list_models(d), load_benchmarks(d))
+
 
 # (method, path regex, handler). Later outcomes append rows.
 ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models$"), h_models),
     ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
     ("GET", re.compile(r"^/view$"), h_view),
+
+    ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
 ]
 
 
