@@ -208,3 +208,18 @@ def test_gguf_corrupt(tmp_path, name):
     p.write_bytes(_case(name))
     with pytest.raises(ValueError):
         list(read_gguf(p))
+
+
+@pytest.mark.parametrize("payload", [b"[" * 100000, b'{"a":' * 100000])
+def test_deeply_nested_header(tmp_path, payload):
+    p = tmp_path / "n.safetensors"
+    p.write_bytes(struct.pack("<Q", len(payload)) + payload)
+    with pytest.raises(ValueError, match="JSON"):
+        list(read_safetensors(p))
+
+
+def test_truncated_safetensors(tmp_path):
+    p = tmp_path / "t.safetensors"
+    p.write_bytes(struct.pack("<Q", 100) + b"{}")
+    with pytest.raises(ValueError):
+        list(read_safetensors(p))
