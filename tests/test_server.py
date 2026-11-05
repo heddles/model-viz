@@ -1,3 +1,4 @@
+import time
 import json
 import math
 import struct
@@ -33,6 +34,12 @@ def base(tmp_path):
     write_st(d / "good.safetensors", [("b", B), ("a", A)])
     (d / "bad.safetensors").write_bytes(struct.pack("<Q", 1 << 60) + b"{}")
     (d / "g1.gguf").write_bytes(b"GGUF")
+    (d / "empty.safetensors").write_bytes(b"")
+    (d / "trunc.safetensors").write_bytes(struct.pack("<Q", 100) + b"{}")
+    huge = json.dumps({"t": {"dtype": "F32", "shape": [1 << 62, 1 << 62], "data_offsets": [0, 4]}}).encode()
+    (d / "huge.safetensors").write_bytes(struct.pack("<Q", len(huge)) + huge + b"\0" * 4)
+    nest = b"[" * 100000
+    (d / "nested.safetensors").write_bytes(struct.pack("<Q", len(nest)) + nest)
     (d / "benchmarks.json").write_text("{}")
     (tmp_path / "x.safetensors").write_bytes(b"secret")
     srv = make_server(d, 0)
@@ -53,10 +60,15 @@ def req(url, method="GET"):
 
 
 def test_list(base):
+    t0 = time.monotonic()
     st, body, _ = req(base + "/api/models")
+    assert time.monotonic() - t0 < 2
     assert st == 200
     by = {m["id"]: m for m in body}
-    assert set(by) == {"good", "bad", "g1"}
+    assert set(by) == {"good", "bad", "g1", "empty", "trunc", "huge", "nested"}
+    for k in ("empty", "trunc", "huge", "nested"):
+        assert isinstance(by[k]["error"], str)
+    assert req(base + "/api/models/good/tensors")[0] == 200
     assert "error" in by["g1"] and by["g1"]["format"] == "gguf"
     assert by["good"] == {"id": "good", "format": "safetensors", "tensor_count": 2}
     assert "error" in by["bad"]
