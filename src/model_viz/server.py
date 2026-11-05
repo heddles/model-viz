@@ -9,13 +9,15 @@ import re
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from model_viz.shape import model_shape
+from model_viz.render import render_png
+from model_viz.shape import model_shape, tensor_points
 from model_viz.analysis import correlations, load_benchmarks
 from model_viz.readers import (
     gguf_tensor_count,
     read_gguf,
+    read_tensor,
     read_safetensors,
     safetensors_tensor_count,
 )
@@ -101,12 +103,29 @@ def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, correlations(list_models(d), load_benchmarks(d))
 
 
+def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    name = parse_qs(urlsplit(handler.path).query).get("tensor", [""])[0]
+    if not name:
+        raise ApiError(400, "missing tensor parameter")
+    path = resolve(handler.server.models_dir, unquote(m.group(1)))
+    if path is None:
+        raise ApiError(404, "unknown model")
+    try:
+        found = read_tensor(path, name)
+    except (ValueError, OSError) as exc:
+        raise ApiError(422, f"cannot read model: {exc}") from exc
+    if found is None:
+        raise ApiError(404, "unknown tensor")
+    return 200, (b"image/png", render_png(tensor_points(*found)))
+
+
 # (method, path regex, handler). Later outcomes append rows.
 ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models$"), h_models),
     ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
     ("GET", re.compile(r"^/view$"), h_view),
     ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
+    ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
 ]
 
@@ -135,9 +154,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _send_html(self, status: int, text: str) -> None:
-        body = text.encode("utf-8")
+        self._send_bytes(status, text.encode("utf-8"), b"text/html; charset=utf-8")
+
+    def _send_bytes(self, status: int, body: bytes, ctype: bytes) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", ctype.decode())
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":
@@ -155,6 +176,8 @@ class Handler(BaseHTTPRequestHandler):
                     status, payload = fn(self, m)
                     if isinstance(payload, HtmlBody):
                         self._send_html(status, payload)
+                    elif isinstance(payload, tuple):
+                        self._send_bytes(status, payload[1], payload[0])
                     else:
                         self._send(status, payload)
                     return

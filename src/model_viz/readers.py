@@ -324,6 +324,15 @@ def read_values(path: str | os.PathLike[str]) -> Iterator[tuple[str, tuple[int, 
         yield name, shape, _decode(raw, dtype)
 
 
+def read_tensor(path: str | os.PathLike[str], name: str) -> tuple[tuple[int, ...], np.ndarray] | None:
+    """Return (shape, decoded values) of one named tensor, or None if absent."""
+    raw_iter = _raw_gguf if Path(path).suffix == ".gguf" else _raw_safetensors
+    for n, dtype, shape, raw in raw_iter(path):
+        if n == name:
+            return shape, _decode(raw, dtype)
+    return None
+
+
 def gguf_tensor_count(path: str | os.PathLike[str]) -> int:
     """Count tensors from the header only. Raises ValueError/OSError."""
     with Path(path).open("rb") as f:
