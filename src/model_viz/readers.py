@@ -9,6 +9,7 @@ import struct
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -118,7 +119,7 @@ def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], in
     return entries
 
 
-def read_safetensors(path: str | os.PathLike[str]) -> Iterator[TensorStats]:
+def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
     """Yield per-tensor statistics in file order, holding one tensor at a time.
 
     Raises ValueError for malformed or unsafe files.
@@ -143,4 +144,4 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[TensorStats]:
                 norm = float(np.sqrt(np.sum(values * values)))
                 zero = float(np.count_nonzero(values == 0) / n)
             del values
-            yield TensorStats(name, dtype, shape, mean, std, norm, zero)
+            yield TensorStats(name, dtype, shape, mean, std, norm, zero).to_dict()
