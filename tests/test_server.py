@@ -257,3 +257,44 @@ def test_all_non_finite_and_shape_render(tmp_path):
         srv.shutdown()
         srv.server_close()
         t.join(5)
+
+
+def _shape_checks(b, mid, names):
+    st, full, _ = req(b + f"/api/models/{mid}/shape")
+    assert st == 200 and [t["name"] for t in full["tensors"]] == names
+    assert len(names) >= 2
+    for t in full["tensors"]:
+        st, one, _ = req(b + f"/api/models/{mid}/shape?tensor=" + t["name"])
+        assert st == 200 and one == {"tensors": [t]}
+    st, body, h = req(b + f"/api/models/{mid}/shape?tensor=nope")
+    assert st == 404 and "error" in body and h.get_content_type() == "application/json"
+    st, empty, _ = req(b + f"/api/models/{mid}/shape?tensor=")
+    assert st == 200 and empty == full
+    return full
+
+
+def test_shape_tensor_filter_safetensors(base, tmp_path):
+    from model_viz.shape import model_shape
+    full = _shape_checks(base, "good", ["b", "a"])
+    assert full == json.loads(json.dumps(model_shape(tmp_path / "models" / "good.safetensors")))
+    st, body, _ = req(base + "/api/models/nope/shape?tensor=a")
+    assert st == 404 and body["error"] == "unknown model"
+    st, body, _ = req(base + "/api/models/trunc/shape?tensor=a")
+    assert st == 422 and "error" in body
+
+
+def test_shape_tensor_filter_gguf(tmp_path):
+    from model_viz.shape import model_shape
+    d = tmp_path / "m"
+    d.mkdir()
+    write_gguf(d / "toy.gguf", [("w", [4, 3], 0), ("v", [10], 0)])
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        full = _shape_checks(f"http://127.0.0.1:{srv.server_address[1]}", "toy", ["w", "v"])
+        assert full == json.loads(json.dumps(model_shape(d / "toy.gguf")))
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
