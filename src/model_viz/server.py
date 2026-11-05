@@ -110,6 +110,11 @@ def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
     d = handler.server.models_dir
+    # Two response shapes (GOAL.md fixes the bare list, so it can't carry a reason):
+    # benchmarks.json missing -> {"reason": ..., "rows": []}; otherwise a bare list.
+    # An existing but empty/invalid file still yields [].
+    if not (d / "benchmarks.json").exists():
+        return 200, {"reason": "benchmarks.json missing: add it to the models directory", "rows": []}
     return 200, correlations(list_models(d), load_benchmarks(d))
 
 
