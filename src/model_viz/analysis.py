@@ -29,11 +29,16 @@ def load_benchmarks(models_dir: Path) -> dict[str, dict[str, float]]:
     for model, scores in data.items():
         if not isinstance(scores, dict):
             continue
-        good = {
-            k: v
-            for k, v in scores.items()
-            if type(v) in (int, float) and math.isfinite(v)
-        }
+        good = {}
+        for k, v in scores.items():
+            if type(v) not in (int, float):
+                continue
+            try:
+                fv = float(v)
+            except OverflowError:
+                continue
+            if math.isfinite(fv):
+                good[k] = fv
         if good:
             out[model] = good
     return out
@@ -46,7 +51,7 @@ def std_descriptor(path: Path) -> float | None:
         for row in (read_gguf if path.suffix == ".gguf" else read_safetensors)(path):
             total += float(row["std"])
             count += 1
-    except (ValueError, OSError):
+    except (ValueError, OSError, TypeError, KeyError, OverflowError):
         return None
     if count == 0:
         return None
@@ -93,7 +98,7 @@ def spearman(x: Sequence[float], y: Sequence[float]) -> float | None:
 
 def correlations(models: Iterable[Path], benchmarks: dict[str, dict[str, float]]) -> list[dict]:
     paths: dict[str, Path] = {}
-    for p in models:
+    for p in sorted(models, key=lambda q: q.name):
         if p.stem in benchmarks:
             paths.setdefault(p.stem, p)
     desc: dict[str, float] = {}

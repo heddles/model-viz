@@ -64,3 +64,9 @@ def test_endpoint(tmp_path):
         srv.shutdown()
         srv.server_close()
         t.join(5)
+
+
+def test_load_benchmarks_huge_int_ignored(tmp_path):
+    from model_viz.analysis import load_benchmarks
+    (tmp_path / "benchmarks.json").write_text('{"m":{"a":1' + "0" * 400 + ',"b":2}}')
+    assert load_benchmarks(tmp_path) == {"m": {"b": 2.0}}
