@@ -130,18 +130,33 @@ def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    # An empty ?tensor= counts as absent, matching h_render.
+    name = parse_qs(urlsplit(handler.path).query).get("tensor", [""])[0]
     path = resolve(handler.server.models_dir, unquote(m.group(1)))
     if path is None:
         raise ApiError(404, "unknown model")
+    if not name:
+        try:
+            result = model_shape(path)
+        except (ValueError, OSError) as exc:
+            raise ApiError(422, f"cannot read model: {exc}") from exc
+        return 200, result
     try:
-        result = model_shape(path)
+        found = read_tensor(path, name)
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
-    return 200, result
+    if found is None:
+        raise ApiError(404, "unknown tensor")
+    return 200, {"tensors": [{"name": name, "points": tensor_points(*found)}]}
 
 
 def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
     d = handler.server.models_dir
+    # Two response shapes (GOAL.md fixes the bare list, so it can't carry a reason):
+    # benchmarks.json missing -> {"reason": ..., "rows": []}; otherwise a bare list.
+    # An existing but empty/invalid file still yields [].
+    if not (d / "benchmarks.json").exists():
+        return 200, {"reason": "benchmarks.json missing: add it to the models directory", "rows": []}
     return 200, correlations(list_models(d), load_benchmarks(d))
 
 
