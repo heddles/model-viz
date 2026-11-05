@@ -51,6 +51,7 @@ def test_endpoint(tmp_path):
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         st, rows = _get(base + "/api/analysis/correlation")
         assert st == 200
+        assert isinstance(rows, list)
         by = {r["benchmark"]: r for r in rows}
         assert by["q"]["n"] == 3 and by["q"]["pearson"] == pytest.approx(1.0)
         assert by["q"]["spearman"] == pytest.approx(1.0)
@@ -59,7 +60,9 @@ def test_endpoint(tmp_path):
             urllib.request.urlopen(urllib.request.Request(base + "/api/analysis/correlation", method="POST"))
         assert e.value.code == 405
         (tmp_path / "benchmarks.json").unlink()
-        assert _get(base + "/api/analysis/correlation")[1] == []
+        st, body = _get(base + "/api/analysis/correlation")
+        assert st == 200 and body["rows"] == []
+        assert "benchmarks.json" in body["reason"] and "missing" in body["reason"]
     finally:
         srv.shutdown()
         srv.server_close()
@@ -70,3 +73,23 @@ def test_load_benchmarks_huge_int_ignored(tmp_path):
     from model_viz.analysis import load_benchmarks
     (tmp_path / "benchmarks.json").write_text('{"m":{"a":1' + "0" * 400 + ',"b":2}}')
     assert load_benchmarks(tmp_path) == {"m": {"b": 2.0}}
+
+
+def test_endpoint_nan_model(tmp_path):
+    for k, sc in {"m1": 1.0, "m2": 2.0, "m3": 4.0}.items():
+        write_st(tmp_path / f"{k}.safetensors", [("a", np.array([-sc, sc, -sc, sc])), ("b", np.array([0, 2 * sc]))])
+    write_st(tmp_path / "nan.safetensors", [("a", np.array([np.nan, 1.0, 2.0, 3.0])), ("b", np.array([0.0, 1.0]))])
+    scores = {"m1": {"q": 10}, "m2": {"q": 20}, "m3": {"q": 40}, "nan": {"q": 5}}
+    (tmp_path / "benchmarks.json").write_text(json.dumps(scores))
+    srv = make_server(tmp_path, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        st, rows = _get(f"http://127.0.0.1:{srv.server_address[1]}/api/analysis/correlation")
+        assert st == 200
+        q = {r["benchmark"]: r for r in rows}["q"]
+        assert q["n"] == 3 and q["pearson"] == pytest.approx(1.0)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)

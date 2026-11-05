@@ -16,3 +16,7 @@ make test    # creates .venv, installs the package with dev extras, runs pytest
 ```
 
 Python 3.11+. See `AGENTS.md` for conventions.
+
+### Correlation endpoint shapes
+
+`GET /api/analysis/correlation` returns a bare JSON list of rows when `benchmarks.json` exists (even if empty/invalid → `[]`). If the file is missing it returns `{"reason": "benchmarks.json missing ...", "rows": []}`.
