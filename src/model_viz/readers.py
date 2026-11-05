@@ -87,7 +87,7 @@ def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], in
         dtype = info.get("dtype")
         shape = info.get("shape")
         offsets = info.get("data_offsets")
-        if dtype not in _DTYPES:
+        if not isinstance(dtype, str) or dtype not in _DTYPES:
             raise ValueError(f"tensor {name!r}: unsupported dtype {dtype!r}")
         if (
             not isinstance(shape, list)

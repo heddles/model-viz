@@ -117,3 +117,14 @@ def test_span_mismatch(tmp_path):
     p = write_st(tmp_path / "s.safetensors", [("t", "F32", [3], b"\0" * 8)])
     with pytest.raises(ValueError, match="shape"):
         list(read_safetensors(p))
+
+
+@pytest.mark.parametrize("bad", [["x"], {"x": 1}, 5, None])
+def test_non_string_dtype(tmp_path, bad):
+    p = write_st(
+        tmp_path / "m.safetensors",
+        [("a", "F32", [1], b"\0\0\0\0")],
+        header_override=lambda h: h["a"].update(dtype=bad),
+    )
+    with pytest.raises(ValueError):
+        list(read_safetensors(p))
