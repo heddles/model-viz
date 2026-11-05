@@ -22,11 +22,7 @@ def tensor_points(shape: tuple[int, ...], values: np.ndarray) -> list[list[float
     k = min(n, MAX_POINTS)
     idx = np.linspace(0, n - 1, k).astype(np.int64)
     s_vals = np.clip(np.nan_to_num(v[idx], nan=0.0, posinf=BIG, neginf=-BIG), -BIG, BIG)
-    with np.errstate(all="ignore"):
-        s = float(np.sqrt(np.mean(s_vals * s_vals)))
-        if s == 0 or not np.isfinite(s):
-            s = 1.0
-        z = np.tanh(s_vals / s)
+    z = np.sign(s_vals) * np.log1p(np.abs(s_vals)) / np.log1p(BIG)  # absolute magnitude
     rows = shape[0] if shape and shape[0] > 0 else 1
     cols = max(n // rows, 1)
     x = (idx // cols) / max(rows - 1, 1)

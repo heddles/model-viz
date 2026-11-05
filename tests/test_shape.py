@@ -64,3 +64,9 @@ def test_errors(web):
     assert req(web + "/api/models/nope/shape")[0] == 404
     assert req(web + "/api/models/bad/shape")[0] == 422
     assert req(web + "/api/models/w/shape")[0] == 200
+
+
+def test_scaled_weights_differ(tmp_path):
+    write_st(tmp_path / "a.safetensors", [("t", [1.0, 2.0, 3.0, 4.0])])
+    write_st(tmp_path / "b.safetensors", [("t", [2.0, 4.0, 6.0, 8.0])])
+    assert model_shape(tmp_path / "a.safetensors") != model_shape(tmp_path / "b.safetensors")
