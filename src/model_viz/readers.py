@@ -23,8 +23,14 @@ _DTYPES: dict[str, tuple[int, str | None]] = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TensorStats:
+    """Per-tensor statistics, computed in float64.
+
+    ``std`` is the population standard deviation (ddof=0). ``l2_norm`` is
+    sqrt(sum(x**2)); ``zero_fraction`` is zero elements / element count.
+    """
+
     name: str
     dtype: str
     shape: tuple[int, ...]
@@ -32,6 +38,18 @@ class TensorStats:
     std: float
     l2_norm: float
     zero_fraction: float
+
+    def to_dict(self) -> dict[str, object]:
+        """JSON-friendly form (shape as a list)."""
+        return {
+            "name": self.name,
+            "dtype": self.dtype,
+            "shape": list(self.shape),
+            "mean": self.mean,
+            "std": self.std,
+            "l2_norm": self.l2_norm,
+            "zero_fraction": self.zero_fraction,
+        }
 
 
 def _decode(raw: bytes, dtype: str) -> np.ndarray:

@@ -80,3 +80,13 @@ def test_unsupported_dtype(tmp_path):
     p = write_st(tmp_path / "d.safetensors", [("t", "F8_E4M3", [2], b"\0\0")])
     with pytest.raises(ValueError, match="F8_E4M3"):
         list(read_safetensors(p))
+
+
+def test_generator_and_json(tmp_path):
+    import inspect
+    assert inspect.isgeneratorfunction(read_safetensors)
+    p = write_st(tmp_path / "j.safetensors", [("t", "F32", [2], np.array([0, 4], "<f4").tobytes())])
+    (rec,) = list(read_safetensors(p))
+    d = json.loads(json.dumps(rec.to_dict()))
+    assert d["shape"] == [2] and d["std"] == 2.0 and d["zero_fraction"] == 0.5
+    assert d["l2_norm"] == 4.0 and set(d) == {"name", "dtype", "shape", "mean", "std", "l2_norm", "zero_fraction"}
