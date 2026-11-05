@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from model_viz.shape import model_shape
 from model_viz.readers import (
     gguf_tensor_count,
     read_gguf,
@@ -73,10 +74,22 @@ def h_tensors(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, rows
 
 
+def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    path = resolve(handler.server.models_dir, unquote(m.group(1)))
+    if path is None:
+        raise ApiError(404, "unknown model")
+    try:
+        result = model_shape(path)
+    except (ValueError, OSError) as exc:
+        raise ApiError(422, f"cannot read model: {exc}") from exc
+    return 200, result
+
+
 # (method, path regex, handler). Later outcomes append rows.
 ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models$"), h_models),
     ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
+    ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
 ]
 
 

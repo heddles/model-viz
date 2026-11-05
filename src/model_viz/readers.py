@@ -132,11 +132,8 @@ def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], in
     return entries
 
 
-def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
-    """Yield per-tensor statistics in file order, holding one tensor at a time.
-
-    Raises ValueError for malformed or unsafe files.
-    """
+def _raw_safetensors(path: str | os.PathLike[str]) -> Iterator[tuple[str, str, tuple[int, ...], bytes]]:
+    """Yield (name, dtype, shape, raw) in file order, one tensor at a time."""
     with Path(path).open("rb") as f:
         file_size = os.fstat(f.fileno()).st_size
         entries = _parse_header(f, file_size)
@@ -146,7 +143,16 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
             raw = f.read(end - start)
             if len(raw) != end - start:
                 raise ValueError(f"tensor {name!r}: truncated data")
-            yield _stats(name, dtype, shape, raw)
+            yield name, dtype, shape, raw
+
+
+def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
+    """Yield per-tensor statistics in file order, holding one tensor at a time.
+
+    Raises ValueError for malformed or unsafe files.
+    """
+    for name, dtype, shape, raw in _raw_safetensors(path):
+        yield _stats(name, dtype, shape, raw)
 
 
 def safetensors_tensor_count(path: str | os.PathLike[str]) -> int:
@@ -286,13 +292,8 @@ def _parse_gguf(f, size: int):
     return entries, data_base
 
 
-def read_gguf(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
-    """Yield per-tensor statistics in file order, one tensor at a time.
-
-    Same dict as read_safetensors. Shapes are reversed from GGUF's
-    innermost-first order into row-major order. Only F32 and F16 tensors are
-    supported; any other dtype, and any malformed file, raises ValueError.
-    """
+def _raw_gguf(path: str | os.PathLike[str]) -> Iterator[tuple[str, str, tuple[int, ...], bytes]]:
+    """Yield (name, dtype, shape, raw) in file order, one tensor at a time."""
     with Path(path).open("rb") as f:
         size = os.fstat(f.fileno()).st_size
         entries, base = _parse_gguf(f, size)
@@ -301,8 +302,26 @@ def read_gguf(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
             raw = f.read(nbytes)
             if len(raw) != nbytes:
                 raise ValueError(f"tensor {name!r}: truncated data")
-            yield _stats(name, dtype, shape, raw)
+            yield name, dtype, shape, raw
             del raw
+
+
+def read_gguf(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
+    """Yield per-tensor statistics in file order, one tensor at a time.
+
+    Same dict as read_safetensors. Shapes are reversed from GGUF's
+    innermost-first order into row-major order. Only F32 and F16 tensors are
+    supported; any other dtype, and any malformed file, raises ValueError.
+    """
+    for name, dtype, shape, raw in _raw_gguf(path):
+        yield _stats(name, dtype, shape, raw)
+
+
+def read_values(path: str | os.PathLike[str]) -> Iterator[tuple[str, tuple[int, ...], np.ndarray]]:
+    """Yield (name, shape, decoded values) in file order, one tensor at a time."""
+    raw_iter = _raw_gguf if Path(path).suffix == ".gguf" else _raw_safetensors
+    for name, dtype, shape, raw in raw_iter(path):
+        yield name, shape, _decode(raw, dtype)
 
 
 def gguf_tensor_count(path: str | os.PathLike[str]) -> int:
