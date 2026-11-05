@@ -85,7 +85,7 @@ def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], in
         raise ValueError("header length exceeds file size")
     try:
         header = json.loads(f.read(header_len).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, MemoryError) as exc:
         raise ValueError(f"header is not valid JSON: {exc}") from exc
     if not isinstance(header, dict):
         raise ValueError("header JSON must be an object")
