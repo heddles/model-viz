@@ -89,7 +89,7 @@ def test_generator_and_json(tmp_path):
     (rec,) = list(read_safetensors(p))
     d = json.loads(json.dumps(rec))
     assert d["shape"] == [2] and d["std"] == 2.0 and d["zero_fraction"] == 0.5
-    assert d["l2_norm"] == 4.0 and set(d) == {"name", "dtype", "shape", "mean", "std", "l2_norm", "zero_fraction"}
+    assert d["l2_norm"] == 4.0 and set(d) == {"name", "dtype", "shape", "mean", "std", "l2_norm", "zero_fraction", "nonfinite_count"}
 
 
 def test_header_order_differs_from_offset_order(tmp_path):
@@ -223,3 +223,35 @@ def test_truncated_safetensors(tmp_path):
     p.write_bytes(struct.pack("<Q", 100) + b"{}")
     with pytest.raises(ValueError):
         list(read_safetensors(p))
+
+
+@pytest.mark.parametrize("dtype", ["F32", "F16", "BF16", "I8"])
+@pytest.mark.parametrize("n", [1000, (1 << 18) + 5000])
+def test_non_finite_stats_match_numpy(dtype, n):
+    from model_viz.readers import _stats_array, _storage, _to_f64
+
+    rng = np.random.default_rng(1)
+    if dtype == "I8":
+        raw = rng.integers(-5, 5, n).astype("i1").tobytes()
+    else:
+        v = rng.standard_normal(n).astype(np.float32)
+        v[::7] = np.nan
+        v[3::11] = np.inf
+        v[5::13] = -np.inf
+        if dtype == "F32":
+            raw = v.astype("<f4").tobytes()
+        elif dtype == "F16":
+            raw = v.astype("<f2").tobytes()
+        else:
+            raw = (v.view(np.uint32) >> 16).astype("<u2").tobytes()
+    st = _storage(raw, dtype)
+    d = _stats_array("t", dtype, (n,), st)
+    vals = _to_f64(st, dtype)
+    f = vals[np.isfinite(vals)]
+    assert d["nonfinite_count"] == n - f.size
+    if dtype != "I8":
+        assert d["nonfinite_count"] > 0
+    assert d["mean"] == pytest.approx(f.mean(), rel=1e-9, abs=1e-12)
+    assert d["std"] == pytest.approx(f.std(), rel=1e-9)
+    assert d["l2_norm"] == pytest.approx(np.sqrt((f * f).sum()), rel=1e-9)
+    assert all(np.isfinite(d[k]) for k in ("mean", "std", "l2_norm"))

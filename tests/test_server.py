@@ -368,6 +368,39 @@ def test_cache_threads(cached):
     [t.join() for t in ts]
     assert len(set(out)) == 1 and len(out) == 8
 
+
+def _serve(d):
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, t, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def test_all_non_finite_and_shape_render(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    write_st(d / "nan.safetensors", [("t", [float("nan"), float("inf")]), ("u", [1.0, float("nan"), 3.0])])
+    srv, t, base = _serve(d)
+    try:
+        with urllib.request.urlopen(base + "/api/models/nan/tensors") as r:
+            assert r.status == 200
+            rows = {x["name"]: x for x in json.loads(r.read())}
+        assert rows["t"]["mean"] is None and rows["t"]["std"] is None and rows["t"]["l2_norm"] is None
+        assert rows["t"]["nonfinite_count"] == 2
+        assert rows["u"]["mean"] == 2.0 and rows["u"]["nonfinite_count"] == 1
+        with urllib.request.urlopen(base + "/api/models/nan/shape") as r:
+            raw = r.read().decode()
+        assert "NaN" not in raw and "Infinity" not in raw
+        shape = json.loads(raw)
+        assert "t" in raw and "u" in raw and shape
+        with urllib.request.urlopen(base + "/api/models/nan/render.png?tensor=t") as r:
+            assert r.read(8) == b"\x89PNG\r\n\x1a\n"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
+
+
 def _shape_checks(b, mid, names):
     st, full, _ = req(b + f"/api/models/{mid}/shape")
     assert st == 200 and [t["name"] for t in full["tensors"]] == names
