@@ -145,3 +145,9 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
                 zero = float(np.count_nonzero(values == 0) / n)
             del values
             yield TensorStats(name, dtype, shape, mean, std, norm, zero).to_dict()
+
+
+def safetensors_tensor_count(path: str | os.PathLike[str]) -> int:
+    """Count tensors from the header only; reads no tensor data. Raises ValueError/OSError."""
+    with Path(path).open("rb") as f:
+        return len(_parse_header(f, os.fstat(f.fileno()).st_size))
