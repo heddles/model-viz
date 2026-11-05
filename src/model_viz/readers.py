@@ -61,17 +61,55 @@ def _decode(raw: bytes, dtype: str) -> np.ndarray:
     return np.frombuffer(raw, dtype=np_dtype)
 
 
-def _stats(name: str, dtype: str, shape: tuple[int, ...], raw: bytes) -> dict[str, Any]:
-    values = _decode(raw, dtype).astype(np.float64)
-    n = values.size
+STATS_CHUNK = 1 << 18  # elements per chunk (2 MiB of float64 per temporary)
+
+
+def _storage(raw: bytes, dtype: str) -> np.ndarray:
+    """1-D view of the stored elements without conversion (BF16 stays uint16)."""
+    _, np_dtype = _DTYPES[dtype]
+    return np.frombuffer(raw, dtype=np_dtype or "<u2")
+
+
+def _to_f64(chunk: np.ndarray, dtype: str) -> np.ndarray:
+    """float64 values of one chunk of storage."""
+    if dtype == "BF16":
+        return (chunk.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    return chunk.astype(np.float64)
+
+
+def _stats_array(name: str, dtype: str, shape: tuple[int, ...], storage: np.ndarray) -> dict[str, Any]:
+    """Statistics of a storage array. Tensors above STATS_CHUNK elements are
+    computed chunk-wise in two passes, so results may differ from a one-shot
+    computation in the last digits; smaller ones use the one-shot formulas."""
+    n = int(storage.size)
     if n == 0:
         mean = std = norm = zero = 0.0
-    else:
+    elif n <= STATS_CHUNK:
+        values = _to_f64(storage, dtype)
         mean = float(values.mean())
         std = float(values.std())
         norm = float(np.sqrt(np.sum(values * values)))
         zero = float(np.count_nonzero(values == 0) / n)
+    else:
+        total = sumsq = 0.0
+        zeros = 0
+        for i in range(0, n, STATS_CHUNK):
+            c = _to_f64(storage[i : i + STATS_CHUNK], dtype)
+            total += float(c.sum())
+            sumsq += float(np.dot(c, c))
+            zeros += int(np.count_nonzero(c == 0))
+        m = total / n
+        m2 = 0.0
+        for i in range(0, n, STATS_CHUNK):
+            c = _to_f64(storage[i : i + STATS_CHUNK], dtype)
+            m2 += float(np.square(c - m).sum())
+        mean, std = m, math.sqrt(m2 / n)
+        norm, zero = math.sqrt(sumsq), zeros / n
     return TensorStats(name, dtype, shape, mean, std, norm, zero).to_dict()
+
+
+def _stats(name: str, dtype: str, shape: tuple[int, ...], raw: bytes) -> dict[str, Any]:
+    return _stats_array(name, dtype, shape, _storage(raw, dtype))
 
 
 def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], int, int]]:
@@ -132,18 +170,29 @@ def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], in
     return entries
 
 
-def _raw_safetensors(path: str | os.PathLike[str]) -> Iterator[tuple[str, str, tuple[int, ...], bytes]]:
-    """Yield (name, dtype, shape, raw) in file order, one tensor at a time."""
+def _mapped_safetensors(
+    path: str | os.PathLike[str], only: str | None = None
+) -> Iterator[tuple[str, str, tuple[int, ...], np.ndarray]]:
+    """Yield (name, dtype, shape, storage) in file order; storage is a read-only
+    1-D memmap (uint16 for BF16). With ``only``, other tensors are never mapped."""
     with Path(path).open("rb") as f:
         file_size = os.fstat(f.fileno()).st_size
         entries = _parse_header(f, file_size)
         base = f.tell()
-        for name, dtype, shape, start, end in entries:
-            f.seek(base + start)
-            raw = f.read(end - start)
-            if len(raw) != end - start:
-                raise ValueError(f"tensor {name!r}: truncated data")
-            yield name, dtype, shape, raw
+    for name, dtype, shape, start, end in entries:
+        if only is not None and name != only:
+            continue
+        itemsize, np_dtype = _DTYPES[dtype]
+        np_dtype = np_dtype or "<u2"
+        n = (end - start) // itemsize
+        if n == 0:
+            yield name, dtype, shape, np.empty(0, dtype=np_dtype)
+            continue
+        try:
+            mm = np.memmap(path, dtype=np_dtype, mode="r", offset=base + start, shape=(n,))
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"tensor {name!r}: truncated data") from exc
+        yield name, dtype, shape, mm
 
 
 def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
@@ -151,8 +200,8 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
 
     Raises ValueError for malformed or unsafe files.
     """
-    for name, dtype, shape, raw in _raw_safetensors(path):
-        yield _stats(name, dtype, shape, raw)
+    for name, dtype, shape, st in _mapped_safetensors(path):
+        yield _stats_array(name, dtype, shape, st)
 
 
 def safetensors_tensor_count(path: str | os.PathLike[str]) -> int:
@@ -317,19 +366,54 @@ def read_gguf(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
         yield _stats(name, dtype, shape, raw)
 
 
-def read_values(path: str | os.PathLike[str]) -> Iterator[tuple[str, tuple[int, ...], np.ndarray]]:
-    """Yield (name, shape, decoded values) in file order, one tensor at a time."""
-    raw_iter = _raw_gguf if Path(path).suffix == ".gguf" else _raw_safetensors
-    for name, dtype, shape, raw in raw_iter(path):
-        yield name, shape, _decode(raw, dtype)
+class Bf16Values:
+    """Lazily decoded BF16 storage: gathers decode only the requested elements."""
+
+    dtype = np.dtype(np.float32)
+
+    def __init__(self, storage: np.ndarray):
+        self._st = storage
+        self.size = int(storage.size)
+        self.shape = (self.size,)
+
+    def __len__(self) -> int:
+        return self.size
+
+    def take(self, idx) -> np.ndarray:
+        bits = np.asarray(self._st.take(idx)).astype(np.uint32) << 16
+        return bits.view(np.float32)
+
+    def __array__(self, dtype=None, copy=None):
+        out = (np.asarray(self._st).astype(np.uint32) << 16).view(np.float32)
+        return out if dtype is None else out.astype(dtype)
 
 
-def read_tensor(path: str | os.PathLike[str], name: str) -> tuple[tuple[int, ...], np.ndarray] | None:
-    """Return (shape, decoded values) of one named tensor, or None if absent."""
-    raw_iter = _raw_gguf if Path(path).suffix == ".gguf" else _raw_safetensors
-    for n, dtype, shape, raw in raw_iter(path):
-        if n == name:
-            return shape, _decode(raw, dtype)
+def _lazy_values(dtype: str, storage: np.ndarray):
+    return Bf16Values(storage) if dtype == "BF16" else storage
+
+
+def read_values(path: str | os.PathLike[str]) -> Iterator[tuple[str, tuple[int, ...], Any]]:
+    """Yield (name, shape, values) in file order, one tensor at a time.
+
+    Safetensors values are lazy (memmap or Bf16Values); both support .size and .take.
+    """
+    if Path(path).suffix == ".gguf":
+        for name, dtype, shape, raw in _raw_gguf(path):
+            yield name, shape, _decode(raw, dtype)
+    else:
+        for name, dtype, shape, st in _mapped_safetensors(path):
+            yield name, shape, _lazy_values(dtype, st)
+
+
+def read_tensor(path: str | os.PathLike[str], name: str) -> tuple[tuple[int, ...], Any] | None:
+    """Return (shape, values) of one named tensor, or None if absent."""
+    if Path(path).suffix == ".gguf":
+        for n, dtype, shape, raw in _raw_gguf(path):
+            if n == name:
+                return shape, _decode(raw, dtype)
+        return None
+    for _, dtype, shape, st in _mapped_safetensors(path, only=name):
+        return shape, _lazy_values(dtype, st)
     return None
 
 
