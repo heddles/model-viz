@@ -227,6 +227,148 @@ def test_gguf_listing_and_tensors(tmp_path):
         t.join(5)
 
 
+# ---- stats cache ----
+import os
+from model_viz import server as srvmod
+from model_viz.server import StatsCache
+
+
+@pytest.fixture
+def cached(tmp_path, monkeypatch):
+    d = tmp_path / "m"
+    d.mkdir()
+    calls = []
+    real = srvmod.read_safetensors
+
+    def counting(p):
+        calls.append(p)
+        return real(p)
+
+    monkeypatch.setattr(srvmod, "read_safetensors", counting)
+    srv = make_server(d, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield d, f"http://127.0.0.1:{srv.server_address[1]}", calls
+    srv.shutdown()
+    srv.server_close()
+
+
+def body(url):
+    with urllib.request.urlopen(url) as r:
+        return r.read()
+
+
+def status(url):
+    try:
+        return urllib.request.urlopen(url).status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+def test_tensors_cached_once(cached):
+    d, url, calls = cached
+    write_st(d / "m.safetensors", [("b", B), ("a", A)])
+    b1 = body(url + "/api/models/m/tensors")
+    b2 = body(url + "/api/models/m/tensors")
+    assert b1 == b2 and len(calls) == 1
+
+
+def test_rewrite_invalidates(cached):
+    d, url, calls = cached
+    p = d / "m.safetensors"
+    write_st(p, [("a", A)])
+    b1 = body(url + "/api/models/m/tensors")
+    write_st(p, [("a", A + [9.0])])
+    b2 = body(url + "/api/models/m/tensors")
+    assert b1 != b2 and len(calls) == 2
+
+
+def test_same_size_new_mtime(cached):
+    d, url, calls = cached
+    p = d / "m.safetensors"
+    write_st(p, [("a", A)])
+    stt = p.stat()
+    b1 = body(url + "/api/models/m/tensors")
+    write_st(p, [("a", [4.0, 3.0, 2.0, 1.0])])
+    assert p.stat().st_size == stt.st_size
+    os.utime(p, ns=(stt.st_atime_ns, stt.st_mtime_ns + 1_000_000_000))
+    b2 = body(url + "/api/models/m/tensors")
+    assert b1 != b2 and len(calls) == 2
+
+
+def test_errors_not_cached(cached):
+    d, url, calls = cached
+    p = d / "m.safetensors"
+    p.write_bytes(struct.pack("<Q", 1 << 60) + b"{}")
+    assert status(url + "/api/models/m/tensors") == 422
+    assert status(url + "/api/models/m/tensors") == 422
+    assert len(calls) == 2
+    stt = p.stat()
+    write_st(p, [("a", A)])
+    os.utime(p, ns=(stt.st_atime_ns, stt.st_mtime_ns + 1_000_000_000))
+    assert status(url + "/api/models/m/tensors") == 200
+    assert status(url + "/api/models/nope/tensors") == 404
+    assert len(calls) == 3
+
+
+def test_mid_read_modification_not_stored(cached, monkeypatch):
+    d, url, calls = cached
+    p = d / "m.safetensors"
+    write_st(p, [("a", A)])
+    real = srvmod.read_safetensors.__wrapped__ if hasattr(srvmod.read_safetensors, "__wrapped__") else None
+    inner = srvmod.read_safetensors
+
+    def racing(path):
+        rows = list(inner(path))
+        write_st(path, [("a", A + [7.0])])
+        return rows
+
+    monkeypatch.setattr(srvmod, "read_safetensors", racing)
+    body(url + "/api/models/m/tensors")
+    monkeypatch.setattr(srvmod, "read_safetensors", inner)
+    n = len(calls)
+    b = json.loads(body(url + "/api/models/m/tensors"))
+    assert len(calls) == n + 1
+    assert b[0]["shape"] == [5]
+
+
+def test_cache_lru_and_stale():
+    c = StatsCache(2)
+    c.put(("a", 1, 1), [1])
+    c.put(("b", 1, 1), [2])
+    assert c.get(("a", 1, 1)) == [1]
+    c.put(("c", 1, 1), [3])
+    assert c.get(("b", 1, 1)) is None and len(c) == 2
+    c.put(("a", 2, 1), [4])
+    assert c.get(("a", 1, 1)) is None and c.get(("a", 2, 1)) == [4]
+
+
+def test_cache_threads(cached):
+    c = StatsCache(4)
+    errs = []
+
+    def work(i):
+        try:
+            for j in range(200):
+                k = (str(j % 20), 1, 1)
+                c.put(k, [i])
+                c.get(k)
+                assert len(c) <= 4
+        except Exception as e:  # pragma: no cover
+            errs.append(e)
+
+    ts = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errs
+    d, url, calls = cached
+    write_st(d / "m.safetensors", [("a", A)])
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(body(url + "/api/models/m/tensors"))) for _ in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert len(set(out)) == 1 and len(out) == 8
+
+
 def _serve(d):
     srv = make_server(d, 0)
     t = threading.Thread(target=srv.serve_forever, daemon=True)

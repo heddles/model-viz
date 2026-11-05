@@ -188,3 +188,21 @@ def test_read_tensor_only_requested(tmp_path, monkeypatch):
     assert shape == (500,) and calls == [(500,)]
     calls.clear()
     assert read_tensor(p, "nope") is None and calls == []
+
+
+def test_tensors_second_request_faster(big):
+    srv = make_server(big, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/api/models/big/tensors"
+    try:
+        t0 = time.monotonic()
+        b1 = urllib.request.urlopen(url).read()
+        t1 = time.monotonic() - t0
+        t0 = time.monotonic()
+        b2 = urllib.request.urlopen(url).read()
+        t2 = time.monotonic() - t0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert b1 == b2
+    assert t1 > 5 * t2
