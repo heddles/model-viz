@@ -74,19 +74,36 @@ def load_benchmarks(models_dir: Path) -> dict[str, dict[str, float]]:
     return read_benchmarks(models_dir).data
 
 
-def std_descriptor(path: Path) -> float | None:
-    """Mean of per-tensor std, streamed; None if unreadable or empty."""
-    total, count = 0.0, 0
+DESCRIPTORS: tuple[str, ...] = ("std", "l2_norm", "zero_fraction")
+
+
+def descriptors(path: Path) -> dict[str, float]:
+    """Mean of each DESCRIPTORS stat over tensors, one streaming pass.
+
+    {} if unreadable or empty; a key is omitted if its mean is non-finite."""
+    totals = dict.fromkeys(DESCRIPTORS, 0.0)
+    count = 0
     try:
         for row in (read_gguf if path.suffix == ".gguf" else read_safetensors)(path):
-            total += float(row["std"])
+            vals = [float(row[k]) for k in DESCRIPTORS]
+            for k, v in zip(DESCRIPTORS, vals):
+                totals[k] += v
             count += 1
     except (ValueError, OSError, TypeError, KeyError, OverflowError):
-        return None
+        return {}
     if count == 0:
-        return None
-    mean = total / count
-    return mean if math.isfinite(mean) else None
+        return {}
+    out = {}
+    for k, t in totals.items():
+        m = t / count
+        if math.isfinite(m):
+            out[k] = m
+    return out
+
+
+def std_descriptor(path: Path) -> float | None:
+    """Mean of per-tensor std, streamed; None if unreadable or empty."""
+    return descriptors(path).get("std")
 
 
 def pearson(x: Sequence[float], y: Sequence[float]) -> float | None:
@@ -131,24 +148,25 @@ def correlations(models: Iterable[Path], benchmarks: dict[str, dict[str, float]]
     for p in sorted(models, key=lambda q: q.name):
         if p.stem in benchmarks:
             paths.setdefault(p.stem, p)
-    desc: dict[str, float] = {}
+    desc: dict[str, dict[str, float]] = {}
     for stem, p in paths.items():
-        d = std_descriptor(p)
-        if d is not None:
+        d = descriptors(p)
+        if d:
             desc[stem] = d
-    names = sorted({b for s in desc for b in benchmarks[s]})
     rows = []
-    for b in names:
-        stems = [s for s in sorted(desc) if b in benchmarks[s]]
-        if len(stems) < 3:
-            continue
-        xs = [desc[s] for s in stems]
-        ys = [benchmarks[s][b] for s in stems]
-        rows.append({
-            "descriptor": "std",
-            "benchmark": b,
-            "pearson": pearson(xs, ys),
-            "spearman": spearman(xs, ys),
-            "n": len(stems),
-        })
+    for dname in DESCRIPTORS:
+        names = sorted({b for s in desc if dname in desc[s] for b in benchmarks[s]})
+        for b in names:
+            stems = [s for s in sorted(desc) if dname in desc[s] and b in benchmarks[s]]
+            if len(stems) < 3:
+                continue
+            xs = [desc[s][dname] for s in stems]
+            ys = [benchmarks[s][b] for s in stems]
+            rows.append({
+                "descriptor": dname,
+                "benchmark": b,
+                "pearson": pearson(xs, ys),
+                "spearman": spearman(xs, ys),
+                "n": len(stems),
+            })
     return rows

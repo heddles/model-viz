@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import threading
 import urllib.error
 import urllib.request
@@ -7,7 +8,7 @@ import urllib.request
 import numpy as np
 import pytest
 
-from model_viz.analysis import load_benchmarks, pearson, spearman
+from model_viz.analysis import correlations, descriptors, load_benchmarks, pearson, spearman
 from model_viz.server import make_server
 from tests.test_server import write_st
 
@@ -143,7 +144,7 @@ def test_endpoint(tmp_path):
         st, rows = _get(base + "/api/analysis/correlation")
         assert st == 200
         assert isinstance(rows, list)
-        by = {r["benchmark"]: r for r in rows}
+        by = {r["benchmark"]: r for r in rows if r["descriptor"] == "std"}
         assert by["q"]["n"] == 3 and by["q"]["pearson"] == pytest.approx(1.0)
         assert by["q"]["spearman"] == pytest.approx(1.0)
         assert by["c"]["n"] == 4 and by["c"]["pearson"] is None
@@ -178,9 +179,96 @@ def test_endpoint_nan_model(tmp_path):
     try:
         st, rows = _get(f"http://127.0.0.1:{srv.server_address[1]}/api/analysis/correlation")
         assert st == 200
-        q = {r["benchmark"]: r for r in rows}["q"]
+        q = {r["benchmark"]: r for r in rows if r["descriptor"] == "std"}["q"]
         assert q["n"] == 3 and q["pearson"] == pytest.approx(1.0)
     finally:
         srv.shutdown()
         srv.server_close()
         t.join(5)
+
+
+def _mk(tmp_path, name, a, b):
+    p = tmp_path / f"{name}.safetensors"
+    write_st(p, [("a", np.array(a, dtype=float)), ("b", np.array(b, dtype=float))])
+    return p
+
+
+def _rows(rows, d):
+    return [r for r in rows if r["descriptor"] == d]
+
+
+def test_new_descriptor_rows(tmp_path):
+    arrs = {
+        "m1": [0, 0, 0, 2], "m2": [0, 0, 2, 2], "m3": [0, 2, 2, 2], "m4": [2, 2, 2, 2],
+    }
+    paths = [_mk(tmp_path, k, v, [1, 1]) for k, v in arrs.items()]
+    d = descriptors(paths[0])
+    assert d["l2_norm"] == pytest.approx((2.0 + math.sqrt(2)) / 2)
+    assert d["zero_fraction"] == pytest.approx(0.375)
+    assert descriptors(paths[3])["zero_fraction"] == 0.0
+    scores = {"m1": {"q": 1}, "m2": {"q": 2}, "m3": {"q": 3}, "m4": {"q": 4}}
+    rows = correlations(paths, scores)
+    l2 = _rows(rows, "l2_norm")[0]
+    xs = [descriptors(p)["l2_norm"] for p in paths]
+    assert l2["n"] == 4
+    assert l2["pearson"] == pytest.approx(float(np.corrcoef(xs, [1, 2, 3, 4])[0, 1]))
+    assert l2["spearman"] == pytest.approx(1.0)
+    zf = _rows(rows, "zero_fraction")[0]
+    assert zf["n"] == 4 and zf["spearman"] == pytest.approx(-1.0)
+    assert zf["pearson"] == pytest.approx(-1.0)
+
+
+def test_row_order_and_keys(tmp_path):
+    paths = [_mk(tmp_path, f"m{i}", [0, i, 2 * i, 5], [1, i]) for i in range(1, 5)]
+    scores = {p.stem: {"z": i, "a": 10 - i * i} for i, p in enumerate(paths)}
+    rows = correlations(paths, scores)
+    assert [(r["descriptor"], r["benchmark"]) for r in rows] == [
+        (d, b) for d in ("std", "l2_norm", "zero_fraction") for b in ("a", "z")
+    ]
+    for r in rows:
+        assert set(r) == {"descriptor", "benchmark", "pearson", "spearman", "n"}
+
+
+def test_fewer_than_three_omitted(tmp_path):
+    paths = [_mk(tmp_path, f"m{i}", [0, i], [i, 1]) for i in range(1, 4)]
+    assert correlations(paths[:2], {"m1": {"q": 1}, "m2": {"q": 2}}) == []
+    scores = {"m1": {"q": 1}, "m2": {"q": 2}, "m3": {}}
+    assert correlations(paths, scores) == []
+
+
+def test_constant_descriptor_null_strict_json(tmp_path):
+    for i in range(1, 4):
+        _mk(tmp_path, f"m{i}", [i, 2 * i], [1, 1 + 2 * i])
+    (tmp_path / "benchmarks.json").write_text(json.dumps({f"m{i}": {"q": i} for i in range(1, 4)}))
+    srv = make_server(tmp_path, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/api/analysis/correlation"
+        with urllib.request.urlopen(url) as r:
+            body = r.read()
+
+        def boom(c):
+            raise AssertionError(c)
+
+        rows = json.loads(body, parse_constant=boom)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
+    zf = _rows(rows, "zero_fraction")[0]
+    assert zf["n"] == 3 and zf["pearson"] is None and zf["spearman"] is None
+    assert _rows(rows, "std")[0]["pearson"] == pytest.approx(1.0)
+
+
+def test_unreadable_per_descriptor(tmp_path):
+    paths = [_mk(tmp_path, f"m{i}", [0, i, i, i], [i, 1]) for i in range(1, 4)]
+    paths.append(_mk(tmp_path, "nan", [np.nan, np.nan, 0, 0], [np.nan, np.nan]))
+    bad = tmp_path / "bad.safetensors"
+    bad.write_bytes(b"x")
+    paths.append(bad)
+    scores = {p.stem: {"q": i} for i, p in enumerate(paths)}
+    rows = correlations(paths, scores)
+    assert _rows(rows, "std")[0]["n"] == 3
+    assert _rows(rows, "l2_norm")[0]["n"] == 3
+    assert _rows(rows, "zero_fraction")[0]["n"] == 4
