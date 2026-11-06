@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from model_viz.render import render_png
 from model_viz.shape import model_shape, tensor_points
-from model_viz.analysis import correlations, load_benchmarks
+from model_viz.analysis import correlations, read_benchmarks
 from model_viz.readers import (
     gguf_tensor_count,
     read_gguf,
@@ -130,37 +130,39 @@ def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
-    # A present-but-empty ?tensor= is a client error; only a missing key means "all tensors".
-    vals = parse_qs(urlsplit(handler.path).query, keep_blank_values=True).get("tensor")
-    name = None if vals is None else vals[0]
+    # A present-but-empty ?tensor= is a client error; repeated names are
+    # deduplicated, keeping request order, and blank entries among them are dropped.
+    raw = parse_qs(urlsplit(handler.path).query, keep_blank_values=True).get("tensor", [])
+    if raw and not any(raw):
+        raise ApiError(400, "empty tensor parameter")
+    names = list(dict.fromkeys(n for n in raw if n))
     path = resolve(handler.server.models_dir, unquote(m.group(1)))
     if path is None:
         raise ApiError(404, "unknown model")
-    if name == "":
-        raise ApiError(400, "missing tensor parameter")
-    if name is None:
+    if not names:
         try:
             result = model_shape(path)
         except (ValueError, OSError) as exc:
             raise ApiError(422, f"cannot read model: {exc}") from exc
         return 200, result
-    try:
-        found = read_tensor(path, name)
-    except (ValueError, OSError) as exc:
-        raise ApiError(422, f"cannot read model: {exc}") from exc
-    if found is None:
-        raise ApiError(404, "unknown tensor")
-    return 200, {"tensors": [{"name": name, "points": tensor_points(*found)}]}
+    out = []
+    for name in names:
+        try:
+            found = read_tensor(path, name)
+        except (ValueError, OSError) as exc:
+            raise ApiError(422, f"cannot read model: {exc}") from exc
+        if found is None:
+            raise ApiError(404, "unknown tensor")
+        out.append({"name": name, "points": tensor_points(*found)})
+    return 200, {"tensors": out}
 
 
 def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
     d = handler.server.models_dir
-    # Two response shapes (GOAL.md fixes the bare list, so it can't carry a reason):
-    # benchmarks.json missing -> {"reason": ..., "rows": []}; otherwise a bare list.
-    # An existing but empty/invalid file still yields [].
-    if not (d / "benchmarks.json").exists():
-        return 200, {"reason": "benchmarks.json missing: add it to the models directory", "rows": []}
-    return 200, correlations(list_models(d), load_benchmarks(d))
+    res = read_benchmarks(d)
+    if res.reason:
+        handler.resp_headers["X-Benchmarks-Warning"] = res.reason
+    return 200, correlations(list_models(d), res.data)
 
 
 def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -225,6 +227,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _dispatch(self) -> None:
+        self.resp_headers = {}
         path = urlsplit(self.path).path
         allowed = []
         try:
@@ -239,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif isinstance(payload, tuple):
                         self._send_bytes(status, payload[1], payload[0])
                     else:
-                        self._send(status, payload)
+                        self._send(status, payload, self.resp_headers)
                     return
                 allowed.append(method)
             if allowed:
