@@ -484,3 +484,47 @@ def test_view_unchanged_and_other_paths_404(base):
     for p in ("/viewer", "/index.html"):
         st, _, _, body = noredirect(base, p)
         assert st == 404 and json.loads(body) == {"error": "not found"}
+
+
+def _http(base, method, path):
+    c = http.client.HTTPConnection(base.split("//")[1])
+    c.request(method, path)
+    r = c.getresponse()
+    out = (r.status, {k.lower(): v for k, v in r.getheaders()}, r.read())
+    c.close()
+    return out
+
+
+def test_head_view(base):
+    st, h, b = _http(base, "HEAD", "/view")
+    assert st == 200 and h["content-type"] == "text/html; charset=utf-8" and b == b""
+
+
+@pytest.mark.parametrize("p", ["/view", "/api/models", "/api/models/good/tensors", "/api/models/good/shape"])
+def test_head_matches_get(base, p):
+    gs, gh, gb = _http(base, "GET", p)
+    hs, hh, hb = _http(base, "HEAD", p)
+    assert gs == hs == 200 and hb == b"" and gb
+    assert hh["content-type"] == gh["content-type"]
+    assert hh["content-length"] == gh["content-length"] == str(len(gb))
+
+
+def test_head_unknown_model(base):
+    st, _, b = _http(base, "HEAD", "/api/models/nope/tensors")
+    assert st == 404 and b == b""
+
+
+def test_view_unknown_html_404(base):
+    for m in ("GET", "HEAD"):
+        st, h, b = _http(base, m, "/view/x")
+        assert st == 404 and h["content-type"].startswith("text/html")
+        assert (b == b"") == (m == "HEAD")
+    st, h, b = _http(base, "GET", "/view/%3Cscript%3E")
+    assert st == 404 and b"<script>" not in b and b"&lt;script&gt;" in b
+
+
+def test_unchanged_post_view_and_json_404(base):
+    st, h, _ = _http(base, "POST", "/view")
+    assert st == 405 and "allow" in h
+    st, h, _ = _http(base, "GET", "/nothing")
+    assert st == 404 and h["content-type"] == "application/json"
