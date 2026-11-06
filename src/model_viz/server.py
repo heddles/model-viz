@@ -26,7 +26,7 @@ from model_viz.readers import (
     safetensors_tensor_count,
     tensor_names,
 )
-from model_viz.viewer import render_index
+from model_viz.viewer import render_error_page, render_index, render_model
 
 
 def list_models(models_dir: Path) -> list[Path]:
@@ -91,17 +91,8 @@ def model_entries(models_dir: Path) -> list[dict]:
 
 
 def view_entries(models_dir: Path) -> list[dict]:
-    """One entry per stem for /view (safetensors preferred); /view still keys by stem."""
-    chosen: dict[str, Path] = {}
-    for p in list_models(models_dir):
-        cur = chosen.get(p.stem)
-        if cur is None or (cur.suffix != ".safetensors" and p.suffix == ".safetensors"):
-            chosen[p.stem] = p
-    out = []
-    for stem, p in chosen.items():
-        e = _entry(stem, p)
-        out.append({"id": stem, **({"error": e["error"]} if "error" in e else {})})
-    return out
+    """One entry per listed file for /view, keyed by assign_ids ids so links resolve."""
+    return [{"id": e["id"], **({"error": e["error"]} if "error" in e else {})} for e in model_entries(models_dir)]
 
 
 def h_models(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -140,10 +131,9 @@ class StatsCache:
             return len(self._d)
 
 
-def h_tensors(handler: "Handler", m: re.Match) -> tuple[int, object]:
-    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+def _load_rows(server, path: Path) -> list[dict]:
     reader = read_gguf if path.suffix == ".gguf" else read_safetensors
-    cache = handler.server.stats_cache
+    cache = server.stats_cache
     try:
         st = path.stat()  # signature taken before reading
         key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
@@ -153,7 +143,12 @@ def h_tensors(handler: "Handler", m: re.Match) -> tuple[int, object]:
             cache.put(key, rows)
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
-    return 200, rows
+    return rows
+
+
+def h_tensors(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+    return 200, _load_rows(handler.server, path)
 
 
 class HtmlBody(str):
@@ -170,6 +165,18 @@ def h_root(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, HtmlBody(render_index(view_entries(handler.server.models_dir)))
+
+
+def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    mid = unquote(m.group(1))
+    path = resolve(handler.server.models_dir, mid)
+    if path is None:
+        return 404, HtmlBody(render_error_page("Unknown model", mid))
+    try:
+        rows = _load_rows(handler.server, path)
+    except ApiError as e:
+        return 422, HtmlBody(render_error_page("Cannot read model", e.msg))
+    return 200, HtmlBody(render_model(mid, rows))
 
 
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -233,6 +240,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
     ("GET", re.compile(r"^/$"), h_root),
     ("GET", re.compile(r"^/view$"), h_view),
+    ("GET", re.compile(r"^/view/([^/]+)$"), h_view_model),
     ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
