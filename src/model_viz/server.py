@@ -154,9 +154,12 @@ def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
-    # Empty ?tensor= values count as absent, matching h_render. Repeated names
-    # are deduplicated, keeping request order.
-    names = list(dict.fromkeys(n for n in parse_qs(urlsplit(handler.path).query).get("tensor", []) if n))
+    # A present-but-empty ?tensor= is a client error; repeated names are
+    # deduplicated, keeping request order, and blank entries among them are dropped.
+    raw = parse_qs(urlsplit(handler.path).query, keep_blank_values=True).get("tensor", [])
+    if raw and not any(raw):
+        raise ApiError(400, "empty tensor parameter")
+    names = list(dict.fromkeys(n for n in raw if n))
     path = resolve(handler.server.models_dir, unquote(m.group(1)))
     if path is None:
         raise ApiError(404, "unknown model")
