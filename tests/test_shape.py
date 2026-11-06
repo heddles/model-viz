@@ -172,3 +172,77 @@ def test_shape_empty_tensor_gguf(gweb):
     st, body, _ = req(gweb + "/api/models/g1/shape?tensor=")
     assert st == 400
     assert "tensor" in body["error"]
+
+# ---- nonfinite_count (issue 35) ----
+from model_viz import readers
+from model_viz.readers import Bf16Values, count_nonfinite
+from model_viz.shape import sample_tensor
+
+
+def _both(url, name):
+    st, full, _ = req(url + "/api/models/w/shape")
+    st2, one, _ = req(url + f"/api/models/w/shape?tensor={name}")
+    return ({t["name"]: t for t in full["tensors"]}[name], one["tensors"][0])
+
+
+def test_http_counts_match_tensors(web):
+    stats = {t["name"]: t for t in req(web + "/api/models/w/tensors")[1]}
+    for name in ("n", "a", "e", "s", "big"):
+        for t in _both(web, name):
+            assert type(t["nonfinite_count"]) is int
+            assert t["nonfinite_count"] == stats[name]["nonfinite_count"]
+            assert all(np.isfinite(c) for p in t["points"] for c in p)
+    assert _both(web, "n")[0]["nonfinite_count"] == 3
+    assert _both(web, "e")[1]["points"] == [[0, 0, 0]]
+    st, body, _ = req(web + "/api/models/w/shape?tensor=n&tensor=a")
+    assert [t["name"] for t in body["tensors"]] == ["n", "a"]
+
+
+def test_direct_mixed_and_allnan():
+    pts, bad = sample_tensor((4,), np.array([1, np.nan, np.inf, -np.inf], dtype="<f4"))
+    assert bad == 3 and len(pts) == 1 and all(np.isfinite(c) for c in pts[0])
+    assert sample_tensor((10,), np.full(10, np.nan)) == ([[0.0, 0.0, 0.0]], 10)
+    assert tensor_points((10,), np.full(10, np.nan)) == [[0.0, 0.0, 0.0]]
+    assert sample_tensor((0, 3), np.zeros((0, 3))) == ([[0.0, 0.0, 0.0]], 0)
+
+
+def test_finite_unchanged():
+    v = np.arange(12, dtype="<f4").reshape(3, 4)
+    pts, bad = sample_tensor((3, 4), v)
+    f = v.reshape(-1).astype(np.float64)
+    assert bad == 0
+    assert [p[2] for p in pts] == [float(np.sign(a) * np.log1p(abs(a)) / np.log1p(1e30)) for a in f]
+
+
+def test_nonfinite_outside_samples():
+    n = 1000
+    v = np.arange(n, dtype="<f4")
+    sampled = set(np.linspace(0, n - 1, MAX_POINTS).astype(int))
+    free = [i for i in range(n) if i not in sampled][:10]
+    v[free] = np.nan
+    pts, bad = sample_tensor((n,), v)
+    assert bad == 10 and len(pts) == MAX_POINTS
+    assert all(np.isfinite(c) for p in pts for c in p)
+
+
+def test_bf16_chunked(monkeypatch):
+    monkeypatch.setattr(readers, "STATS_CHUNK", 7)
+    f = np.arange(30, dtype="<f4")
+    f[[0, 6, 7, 29]] = [np.nan, np.inf, -np.inf, np.nan]
+    st = (f.view("<u4") >> 16).astype("<u2")
+    assert count_nonfinite(Bf16Values(st)) == 4
+    assert count_nonfinite(f) == 4
+    assert sample_tensor((30,), Bf16Values(st))[1] == 4
+
+
+def test_gguf_nonfinite(tmp_path):
+    d = tmp_path / "g"
+    d.mkdir()
+    write_gguf(d / "w.gguf", "x", (4,), [1.0, float("nan"), float("inf"), 2.0])
+    srv, url = _srv(d)
+    try:
+        t = req(url + "/api/models/w/shape")[1]["tensors"][0]
+        assert t["nonfinite_count"] == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
