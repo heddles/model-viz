@@ -130,24 +130,28 @@ def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
-    # An empty ?tensor= counts as absent, matching h_render.
-    name = parse_qs(urlsplit(handler.path).query).get("tensor", [""])[0]
+    # Empty ?tensor= values count as absent, matching h_render. Repeated names
+    # are deduplicated, keeping request order.
+    names = list(dict.fromkeys(n for n in parse_qs(urlsplit(handler.path).query).get("tensor", []) if n))
     path = resolve(handler.server.models_dir, unquote(m.group(1)))
     if path is None:
         raise ApiError(404, "unknown model")
-    if not name:
+    if not names:
         try:
             result = model_shape(path)
         except (ValueError, OSError) as exc:
             raise ApiError(422, f"cannot read model: {exc}") from exc
         return 200, result
-    try:
-        found = read_tensor(path, name)
-    except (ValueError, OSError) as exc:
-        raise ApiError(422, f"cannot read model: {exc}") from exc
-    if found is None:
-        raise ApiError(404, "unknown tensor")
-    return 200, {"tensors": [{"name": name, "points": tensor_points(*found)}]}
+    out = []
+    for name in names:
+        try:
+            found = read_tensor(path, name)
+        except (ValueError, OSError) as exc:
+            raise ApiError(422, f"cannot read model: {exc}") from exc
+        if found is None:
+            raise ApiError(404, "unknown tensor")
+        out.append({"name": name, "points": tensor_points(*found)})
+    return 200, {"tensors": out}
 
 
 def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
