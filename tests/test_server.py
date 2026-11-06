@@ -425,6 +425,25 @@ def test_shape_tensor_filter_safetensors(base, tmp_path):
     assert st == 422 and "error" in body
 
 
+def test_shape_multiple_tensors(base):
+    u = base + "/api/models/good/shape"
+    _, full, _ = req(u)
+    by = {t["name"]: t for t in full["tensors"]}
+    st, body, _ = req(u + "?tensor=a&tensor=b")
+    assert st == 200 and body == {"tensors": [by["a"], by["b"]]}
+    st, body, _ = req(u + "?tensor=b&tensor=a")
+    assert st == 200 and body == {"tensors": [by["b"], by["a"]]}
+    st, body, _ = req(u + "?tensor=a&tensor=a")
+    assert st == 200 and body == {"tensors": [by["a"]]}
+    st, body, _ = req(u + "?tensor=&tensor=a")
+    assert st == 200 and body == {"tensors": [by["a"]]}
+    for q in ("?tensor=a&tensor=x", "?tensor=x&tensor=a"):
+        st, body, _ = req(u + q)
+        assert st == 404 and body == {"error": "unknown tensor"}
+    st, body, _ = req(base + "/api/models/trunc/shape?tensor=a&tensor=b")
+    assert st == 422 and "error" in body
+
+
 def test_shape_tensor_filter_gguf(tmp_path):
     from model_viz.shape import model_shape
     d = tmp_path / "m"
