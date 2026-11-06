@@ -146,6 +146,33 @@ def test_server_cap(gweb):
     assert all(len(t["points"]) <= MAX_POINTS for t in body["tensors"])
 
 
+def test_shape_empty_tensor_web(web):
+    st, body, _ = req(web + "/api/models/w/shape?tensor=")
+    assert st == 400
+    assert "tensor" in body["error"]
+    # The empty check runs before the model lookup.
+    assert req(web + "/api/models/nope/shape?tensor=")[0] == 400
+    assert req(web + "/api/models/nope/shape?tensor=a")[0] == 404
+
+
+def test_shape_repeated_with_blank_unchanged(web):
+    st, body, _ = req(web + "/api/models/w/shape?tensor=a&tensor=")
+    assert st == 200
+    assert [t["name"] for t in body["tensors"]] == ["a"]
+
+
+def test_shape_named_tensor_web(web):
+    st, body, _ = req(web + "/api/models/w/shape?tensor=a")
+    assert st == 200
+    assert [t["name"] for t in body["tensors"]] == ["a"]
+    assert req(web + "/api/models/w/shape?tensor=zzz")[0] == 404
+
+
+def test_shape_empty_tensor_gguf(gweb):
+    st, body, _ = req(gweb + "/api/models/g1/shape?tensor=")
+    assert st == 400
+    assert "tensor" in body["error"]
+
 # ---- nonfinite_count (issue 35) ----
 from model_viz import readers
 from model_viz.readers import Bf16Values, count_nonfinite
