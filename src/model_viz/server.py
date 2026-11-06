@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import math
 import os
@@ -266,7 +267,7 @@ class Handler(BaseHTTPRequestHandler):
                 m = rx.match(path)
                 if not m:
                     continue
-                if method == self.command:
+                if method == self.command or (self.command == "HEAD" and method == "GET"):
                     status, payload = fn(self, m)
                     if isinstance(payload, Redirect):
                         self._send_redirect(status, payload)
@@ -278,6 +279,9 @@ class Handler(BaseHTTPRequestHandler):
                         self._send(status, payload, self.resp_headers)
                     return
                 allowed.append(method)
+            if self.command in ("GET", "HEAD") and path.startswith("/view/"):
+                self._send_html(404, f"<p>Not found: {html.escape(unquote(path))}</p>")
+                return
             if allowed:
                 raise ApiError(405, "method not allowed")
             raise ApiError(404, "not found")
@@ -287,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:  # keep serving
             self._send(500, {"error": "internal error"})
 
-    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _dispatch
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = _dispatch
 
     def log_message(self, format, *args):  # noqa: A002
         pass
