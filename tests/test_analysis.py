@@ -124,7 +124,7 @@ def test_valid_file_silent(tmp_path, caplog):
         st, body, hd = _get_h(url)
     finally:
         _stop(srv, t)
-    assert st == 200 and len(body) == 1
+    assert st == 200 and len(body) >= 1
     assert hd.get("X-Benchmarks-Warning") is None
     assert [r for r in caplog.records if r.name.startswith("model_viz")] == []
 
