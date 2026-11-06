@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from model_viz.render import render_png
 from model_viz.shape import model_shape, tensor_entry, tensor_points
-from model_viz.analysis import correlations, read_benchmarks
+from model_viz.analysis import correlations, ids_for_paths, read_benchmarks
 from model_viz.readers import (
     gguf_tensor_count,
     read_gguf,
@@ -44,17 +44,23 @@ def list_models(models_dir: Path) -> list[Path]:
 def assign_ids(models_dir: Path) -> dict[str, Path]:
     """Map id -> file. Id is the stem when unique and not equal to any listed
     filename; otherwise the full filename. Depends only on directory contents."""
-    files = list_models(models_dir)
-    names = {p.name for p in files}
-    counts: dict[str, int] = {}
-    for p in files:
-        counts[p.stem] = counts.get(p.stem, 0) + 1
-    return {(p.stem if counts[p.stem] == 1 and p.stem not in names else p.name): p for p in files}
+    return ids_for_paths(list_models(models_dir))
 
 
 def resolve(models_dir: Path, model_id: str) -> Path | None:
     """Find a listed file by id (see assign_ids); the id is never used to build a path."""
     return assign_ids(models_dir).get(model_id)
+
+
+def resolve_or_404(models_dir: Path, model_id: str) -> Path:
+    ids = assign_ids(models_dir)
+    p = ids.get(model_id)
+    if p is not None:
+        return p
+    cands = sorted(i for i, q in ids.items() if q.stem == model_id)
+    if len(cands) >= 2:
+        raise ApiError(404, "unknown model; did you mean: " + ", ".join(cands))
+    raise ApiError(404, "unknown model")
 
 
 class ApiError(Exception):
@@ -130,9 +136,7 @@ class StatsCache:
 
 
 def h_tensors(handler: "Handler", m: re.Match) -> tuple[int, object]:
-    path = resolve(handler.server.models_dir, unquote(m.group(1)))
-    if path is None:
-        raise ApiError(404, "unknown model")
+    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
     reader = read_gguf if path.suffix == ".gguf" else read_safetensors
     cache = handler.server.stats_cache
     try:
@@ -170,9 +174,7 @@ def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
     if raw and not any(raw):
         raise ApiError(400, "empty tensor parameter")
     names = list(dict.fromkeys(n for n in raw if n))
-    path = resolve(handler.server.models_dir, unquote(m.group(1)))
-    if path is None:
-        raise ApiError(404, "unknown model")
+    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
     if not names:
         try:
             result = model_shape(path)
@@ -203,9 +205,7 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
     name = parse_qs(urlsplit(handler.path).query).get("tensor", [""])[0]
     if not name:
         raise ApiError(400, "missing tensor parameter")
-    path = resolve(handler.server.models_dir, unquote(m.group(1)))
-    if path is None:
-        raise ApiError(404, "unknown model")
+    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
     try:
         found = read_tensor(path, name)
     except (ValueError, OSError) as exc:

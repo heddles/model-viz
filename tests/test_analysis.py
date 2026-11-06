@@ -272,3 +272,30 @@ def test_unreadable_per_descriptor(tmp_path):
     assert _rows(rows, "std")[0]["n"] == 3
     assert _rows(rows, "l2_norm")[0]["n"] == 3
     assert _rows(rows, "zero_fraction")[0]["n"] == 4
+
+
+def test_ids_for_paths(tmp_path):
+    from model_viz.analysis import ids_for_paths
+
+    ps = [tmp_path / n for n in ("u.gguf", "b.gguf", "b.safetensors", "a.gguf", "a.gguf.safetensors")]
+    assert sorted(ids_for_paths(ps)) == sorted(
+        ["u", "b.gguf", "b.safetensors", "a", "a.gguf.safetensors"])
+
+
+def test_correlations_same_stem_pair_uses_ids(tmp_path):
+    from tests.test_server import write_gguf
+
+    b_st = _mk(tmp_path, "b", [1, 2, 3], [4, 5, 7])
+    b_gg = tmp_path / "b.gguf"
+    write_gguf(b_gg)
+    c = _mk(tmp_path, "c", [2, 4, 9], [1, 1, 2])
+    d = _mk(tmp_path, "d", [5, 1, 1], [3, 8, 2])
+    models = [b_st, b_gg, c, d]
+    bench = {"c": {"x": 1.0}, "d": {"x": 2.0}}
+    bare = dict(bench, b={"x": 3.0})
+    assert correlations(models, bare) == correlations(models, bench) == []
+    sep = dict(bench, **{"b.safetensors": {"x": 3.0}})
+    assert [r["n"] for r in correlations(models, sep) if r["benchmark"] == "x"]
+    assert all(r["n"] == 3 for r in correlations(models, sep))
+    both = dict(sep, **{"b.gguf": {"x": 4.0}})
+    assert all(r["n"] in (3, 4) for r in correlations(models, both))
