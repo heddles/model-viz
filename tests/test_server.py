@@ -1,4 +1,5 @@
 import time
+import http.client
 import json
 import math
 import struct
@@ -459,3 +460,27 @@ def test_shape_tensor_filter_gguf(tmp_path):
         srv.shutdown()
         srv.server_close()
         t.join(5)
+
+
+def noredirect(base, path, method="GET"):
+    c = http.client.HTTPConnection(base.removeprefix("http://"), timeout=5)
+    try:
+        c.request(method, path)
+        r = c.getresponse()
+        return r.status, r.getheader("Location"), r.getheader("Content-Type"), r.read()
+    finally:
+        c.close()
+
+
+def test_root_redirects_to_view(base):
+    st, loc, _, body = noredirect(base, "/")
+    assert (st, loc, body) == (302, "/view", b"")
+    assert noredirect(base, "/", "POST")[0] == 405
+
+
+def test_view_unchanged_and_other_paths_404(base):
+    st, loc, ctype, body = noredirect(base, "/view")
+    assert st == 200 and loc is None and ctype == "text/html; charset=utf-8" and body
+    for p in ("/viewer", "/index.html"):
+        st, _, _, body = noredirect(base, p)
+        assert st == 404 and json.loads(body) == {"error": "not found"}
