@@ -6,14 +6,20 @@ import html
 from urllib.parse import quote
 
 
-def render_index(model_ids: list[str]) -> str:
-    """Render the model index page listing each id with a link to its tensors."""
-    if model_ids:
-        items = "\n".join(
-            f'<li><a href="/api/models/{quote(i, safe="")}/tensors">{html.escape(i)}</a></li>'
-            for i in model_ids
-        )
-        body = f"<ul>\n{items}\n</ul>"
+def _item(e: dict) -> str:
+    i = e["id"]
+    if e.get("error") is not None:
+        return f'<li>{html.escape(i)} <span class="unreadable">(unreadable: {html.escape(str(e["error"]))})</span></li>'
+    return f'<li><a href="/api/models/{quote(i, safe="")}/tensors">{html.escape(i)}</a></li>'
+
+
+def render_index(entries: list[dict]) -> str:
+    """Render the index page; entries are dicts with "id" and optional "error".
+
+    Errored entries are shown as non-link text marked unreadable.
+    """
+    if entries:
+        body = "<ul>\n" + "\n".join(_item(e) for e in entries) + "\n</ul>"
     else:
         body = "<p>No models found.</p>"
     return (
