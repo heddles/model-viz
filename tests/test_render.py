@@ -7,7 +7,7 @@ import pytest
 
 from model_viz.render import render_png
 from model_viz.server import make_server
-from test_server import req, write_st
+from test_server import req, write_gguf, write_st
 
 
 def test_render_png_basics():
@@ -61,3 +61,51 @@ def test_errors(base):
     ]:
         assert req(base + url)[0] == code
     assert req(base + "/api/models")[0] == 200
+
+
+def _serve(d):
+    srv = make_server(d, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def test_missing_tensor_lists_names(base):
+    for q in ("", "?tensor="):
+        st, body, h = req(base + "/api/models/s/render.png" + q)
+        assert st == 400 and h["Content-Type"] == "application/json"
+        assert body == {"error": "missing tensor parameter", "tensors": ["a b/c.weight", "p%q"]}
+
+
+def test_unknown_tensor_json(base):
+    st, body, h = req(base + "/api/models/s/render.png?tensor=nope")
+    assert st == 404 and h["Content-Type"] == "application/json"
+    assert body == {"error": "unknown tensor"}
+
+
+@pytest.mark.parametrize("count,trunc", [(50, False), (51, True)])
+def test_missing_tensor_limit(tmp_path, count, trunc):
+    names = [f"t{i:03d}" for i in range(count)]
+    write_st(tmp_path / "big.safetensors", [(n, [[1.0]]) for n in names])
+    srv, url = _serve(tmp_path)
+    try:
+        st, body, _ = req(url + "/api/models/big/render.png")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert st == 400 and body["tensors"] == names[:50]
+    assert ("truncated" in body) == trunc
+    assert body.get("truncated", True) is True
+
+
+def test_gguf_render_errors(tmp_path):
+    write_gguf(tmp_path / "g.gguf", [(f"w{i}", [2, 2], 0) for i in range(51)])
+    srv, url = _serve(tmp_path)
+    try:
+        st, body, _ = req(url + "/api/models/g/render.png")
+        assert st == 400 and body["tensors"] == [f"w{i}" for i in range(50)] and body["truncated"] is True
+        st, body, h = req(url + "/api/models/g/render.png?tensor=nope")
+        assert st == 404 and body == {"error": "unknown tensor"} and h["Content-Type"] == "application/json"
+        assert req(url + "/api/models/zz/render.png")[0] == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()

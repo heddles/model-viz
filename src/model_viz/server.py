@@ -24,6 +24,7 @@ from model_viz.readers import (
     read_tensor,
     read_safetensors,
     safetensors_tensor_count,
+    tensor_names,
 )
 from model_viz.viewer import render_error_page, render_index, render_model
 
@@ -64,10 +65,14 @@ def resolve_or_404(models_dir: Path, model_id: str) -> Path:
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, msg: str):
+    def __init__(self, status: int, msg: str, extra: dict | None = None):
         super().__init__(msg)
         self.status = status
         self.msg = msg
+        self.extra = extra or {}
+
+
+RENDER_LIST_LIMIT = 50
 
 
 def _entry(mid: str, p: Path) -> dict:
@@ -210,9 +215,16 @@ def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
     name = parse_qs(urlsplit(handler.path).query).get("tensor", [""])[0]
-    if not name:
-        raise ApiError(400, "missing tensor parameter")
     path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+    if not name:
+        try:
+            names = tensor_names(path)
+        except (ValueError, OSError) as exc:
+            raise ApiError(422, f"cannot read model: {exc}") from exc
+        extra: dict = {"tensors": names[:RENDER_LIST_LIMIT]}
+        if len(names) > RENDER_LIST_LIMIT:
+            extra["truncated"] = True
+        raise ApiError(400, "missing tensor parameter", extra)
     try:
         found = read_tensor(path, name)
     except (ValueError, OSError) as exc:
@@ -304,7 +316,7 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, "not found")
         except ApiError as e:
             hdr = {"Allow": ", ".join(sorted(set(allowed)))} if e.status == 405 else None
-            self._send(e.status, {"error": e.msg}, hdr)
+            self._send(e.status, {**e.extra, "error": e.msg}, hdr)
         except Exception:  # keep serving
             self._send(500, {"error": "internal error"})
 
