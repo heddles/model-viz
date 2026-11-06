@@ -21,6 +21,14 @@ Python 3.11+. See `AGENTS.md` for conventions.
 
 `GET /api/analysis/correlation` returns a bare JSON list of rows when `benchmarks.json` exists (even if empty/invalid → `[]`). If the file is missing it returns `{"reason": "benchmarks.json missing ...", "rows": []}`.
 
+### Render endpoint
+
+`GET /api/models/{id}/render.png?tensor=NAME` returns a PNG (`image/png`) of the named tensor.
+
+- Missing or empty `tensor` -> `400` with JSON `{"error": "missing tensor parameter", "tensors": [...]}`; `tensors` lists up to 50 tensor names in file order, and `"truncated": true` is added only when the model has more than 50.
+- Unknown `tensor` -> `404` with JSON `{"error": "unknown tensor"}`.
+- Unknown model -> `404`; unreadable model file -> `422`.
+
 ## Model ids
 
 - Only top-level `*.safetensors` / `*.gguf` regular files in `--models-dir` are listed; subdirectories and symlinks are ignored.

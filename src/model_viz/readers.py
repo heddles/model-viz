@@ -462,3 +462,12 @@ def gguf_tensor_count(path: str | os.PathLike[str]) -> int:
     """Count tensors from the header only. Raises ValueError/OSError."""
     with Path(path).open("rb") as f:
         return len(_parse_gguf(f, os.fstat(f.fileno()).st_size)[0])
+
+
+def tensor_names(path: str | os.PathLike[str]) -> list[str]:
+    """Tensor names in file order, from the header only. Raises ValueError/OSError."""
+    with Path(path).open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if Path(path).suffix == ".gguf":
+            return [e[0] for e in _parse_gguf(f, size)[0]]
+        return [e[0] for e in _parse_header(f, size)]
