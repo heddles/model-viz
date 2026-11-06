@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from model_viz.render import render_png
 from model_viz.shape import model_shape, tensor_points
-from model_viz.analysis import correlations, load_benchmarks
+from model_viz.analysis import correlations, read_benchmarks
 from model_viz.readers import (
     gguf_tensor_count,
     read_gguf,
@@ -156,12 +156,10 @@ def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
     d = handler.server.models_dir
-    # Two response shapes (GOAL.md fixes the bare list, so it can't carry a reason):
-    # benchmarks.json missing -> {"reason": ..., "rows": []}; otherwise a bare list.
-    # An existing but empty/invalid file still yields [].
-    if not (d / "benchmarks.json").exists():
-        return 200, {"reason": "benchmarks.json missing: add it to the models directory", "rows": []}
-    return 200, correlations(list_models(d), load_benchmarks(d))
+    res = read_benchmarks(d)
+    if res.reason:
+        handler.resp_headers["X-Benchmarks-Warning"] = res.reason
+    return 200, correlations(list_models(d), res.data)
 
 
 def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -226,6 +224,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _dispatch(self) -> None:
+        self.resp_headers = {}
         path = urlsplit(self.path).path
         allowed = []
         try:
@@ -240,7 +239,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif isinstance(payload, tuple):
                         self._send_bytes(status, payload[1], payload[0])
                     else:
-                        self._send(status, payload)
+                        self._send(status, payload, self.resp_headers)
                     return
                 allowed.append(method)
             if allowed:

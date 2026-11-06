@@ -3,45 +3,75 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 from collections.abc import Iterable, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 
 from model_viz.readers import read_gguf, read_safetensors
 
+logger = logging.getLogger(__name__)
+
 MAX_BENCH_BYTES = 1_000_000
 
 
-def load_benchmarks(models_dir: Path) -> dict[str, dict[str, float]]:
-    """Read models_dir/benchmarks.json; any problem yields {} or drops the bad entries."""
+class BenchmarkResult(NamedTuple):
+    data: dict[str, dict[str, float]]
+    reason: str | None
+
+
+def read_benchmarks(models_dir: Path) -> BenchmarkResult:
+    """Read models_dir/benchmarks.json; reason is set only for file-level problems."""
     p = Path(models_dir) / "benchmarks.json"
+
+    def fail(reason: str, level: int = logging.WARNING) -> BenchmarkResult:
+        logger.log(level, "%s: %s", p, reason)
+        return BenchmarkResult({}, reason)
+
     try:
         if p.stat().st_size > MAX_BENCH_BYTES:
-            return {}
+            return fail("benchmarks.json too large")
         data = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
-        return {}
+    except FileNotFoundError:
+        return fail("benchmarks.json not found", logging.INFO)
+    except OSError:
+        return fail("benchmarks.json unreadable")
+    except (ValueError, RecursionError):
+        return fail("benchmarks.json is not valid JSON")
     if not isinstance(data, dict):
-        return {}
+        return fail("benchmarks.json top level must be an object")
     out: dict[str, dict[str, float]] = {}
+    skipped = 0
     for model, scores in data.items():
         if not isinstance(scores, dict):
+            skipped += 1
             continue
         good = {}
         for k, v in scores.items():
             if type(v) not in (int, float):
+                skipped += 1
                 continue
             try:
                 fv = float(v)
             except OverflowError:
+                skipped += 1
                 continue
             if math.isfinite(fv):
                 good[k] = fv
+            else:
+                skipped += 1
         if good:
             out[model] = good
-    return out
+    if skipped:
+        logger.warning("%s: skipped %d invalid benchmark entries/scores", p, skipped)
+    return BenchmarkResult(out, None)
+
+
+def load_benchmarks(models_dir: Path) -> dict[str, dict[str, float]]:
+    return read_benchmarks(models_dir).data
 
 
 DESCRIPTORS: tuple[str, ...] = ("std", "l2_norm", "zero_fraction")
