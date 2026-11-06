@@ -41,14 +41,20 @@ def list_models(models_dir: Path) -> list[Path]:
     return out
 
 
-def resolve(models_dir: Path, model_id: str) -> Path | None:
-    """Find a listed file by stem; the id is never used to build a path.
+def assign_ids(models_dir: Path) -> dict[str, Path]:
+    """Map id -> file. Id is the stem when unique and not equal to any listed
+    filename; otherwise the full filename. Depends only on directory contents."""
+    files = list_models(models_dir)
+    names = {p.name for p in files}
+    counts: dict[str, int] = {}
+    for p in files:
+        counts[p.stem] = counts.get(p.stem, 0) + 1
+    return {(p.stem if counts[p.stem] == 1 and p.stem not in names else p.name): p for p in files}
 
-    If both formats share a stem, safetensors wins (listing order is by name).
-    """
-    matches = [p for p in list_models(models_dir) if p.stem == model_id]
-    matches.sort(key=lambda p: p.suffix != ".safetensors")
-    return matches[0] if matches else None
+
+def resolve(models_dir: Path, model_id: str) -> Path | None:
+    """Find a listed file by id (see assign_ids); the id is never used to build a path."""
+    return assign_ids(models_dir).get(model_id)
 
 
 class ApiError(Exception):
@@ -58,30 +64,33 @@ class ApiError(Exception):
         self.msg = msg
 
 
+def _entry(mid: str, p: Path) -> dict:
+    gguf = p.suffix == ".gguf"
+    item: dict[str, object] = {"id": mid, "format": "gguf" if gguf else "safetensors"}
+    try:
+        item["tensor_count"] = (gguf_tensor_count if gguf else safetensors_tensor_count)(p)
+    except (ValueError, OSError) as exc:
+        item["error"] = str(exc)
+    return item
+
+
 def model_entries(models_dir: Path) -> list[dict]:
     """One /api/models entry per listed file (id, format, tensor_count or error)."""
-    result = []
-    for p in list_models(models_dir):
-        gguf = p.suffix == ".gguf"
-        item: dict[str, object] = {"id": p.stem, "format": "gguf" if gguf else "safetensors"}
-        try:
-            item["tensor_count"] = (gguf_tensor_count if gguf else safetensors_tensor_count)(p)
-        except (ValueError, OSError) as exc:
-            item["error"] = str(exc)
-        result.append(item)
-    return result
+    return [_entry(mid, p) for mid, p in assign_ids(models_dir).items()]
 
 
 def view_entries(models_dir: Path) -> list[dict]:
-    """One entry per stem for /view. A shared stem is represented by the file
-    resolve() would pick (safetensors first), so it is unreadable only if that
-    file's entry has an error."""
-    chosen: dict[str, dict] = {}
-    for e in model_entries(models_dir):
-        cur = chosen.get(e["id"])
-        if cur is None or (cur["format"] != "safetensors" and e["format"] == "safetensors"):
-            chosen[e["id"]] = e
-    return [{"id": e["id"], **({"error": e["error"]} if "error" in e else {})} for e in chosen.values()]
+    """One entry per stem for /view (safetensors preferred); /view still keys by stem."""
+    chosen: dict[str, Path] = {}
+    for p in list_models(models_dir):
+        cur = chosen.get(p.stem)
+        if cur is None or (cur.suffix != ".safetensors" and p.suffix == ".safetensors"):
+            chosen[p.stem] = p
+    out = []
+    for stem, p in chosen.items():
+        e = _entry(stem, p)
+        out.append({"id": stem, **({"error": e["error"]} if "error" in e else {})})
+    return out
 
 
 def h_models(handler: "Handler", m: re.Match) -> tuple[int, object]:

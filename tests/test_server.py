@@ -212,12 +212,13 @@ def test_gguf_listing_and_tensors(tmp_path):
     try:
         _, body, _ = req(b + "/api/models")
         by = [(m["id"], m["format"]) for m in body]
-        assert ("g1", "gguf") in by and ("g1", "safetensors") in by
+        assert ("g1.gguf", "gguf") in by and ("g1.safetensors", "safetensors") in by
         assert any(m["id"] == "trunc" and "error" in m for m in body)
         st, _, _ = req(b + "/api/models/trunc/tensors")
         assert st == 422
-        st, rows, _ = req(b + "/api/models/g1/tensors")
-        assert st == 200 and rows[0]["name"] == "s"  # safetensors wins on shared stem
+        st, rows, _ = req(b + "/api/models/g1.safetensors/tensors")
+        assert st == 200 and rows[0]["name"] == "s"
+        assert req(b + "/api/models/g1/tensors")[0] == 404
         (d / "g1.safetensors").unlink()
         st, rows, _ = req(b + "/api/models/g1/tensors")
         assert st == 200 and rows[0]["shape"] == [3, 4]
@@ -484,6 +485,73 @@ def test_view_unchanged_and_other_paths_404(base):
     for p in ("/viewer", "/index.html"):
         st, _, _, body = noredirect(base, p)
         assert st == 404 and json.loads(body) == {"error": "not found"}
+
+
+# ---- disambiguated ids ----
+from model_viz.server import assign_ids
+
+
+def _serve(d):
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, t, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def test_same_stem_pair_ids(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    write_gguf(d / "pair.gguf")
+    write_st(d / "pair.safetensors", [("only_st", A), ("other", B)])
+    write_st(d / "solo.safetensors", [("z", A)])
+    srv, t, b = _serve(d)
+    try:
+        _, body, _ = req(b + "/api/models")
+        ids = [m["id"] for m in body]
+        assert sorted(ids) == ["pair.gguf", "pair.safetensors", "solo"]
+        st, rows, _ = req(b + "/api/models/pair.safetensors/tensors")
+        assert st == 200 and sorted(r["name"] for r in rows) == ["only_st", "other"]
+        st, rows, _ = req(b + "/api/models/pair.gguf/tensors")
+        assert st == 200 and rows and rows[0]["shape"] == [3, 4]
+        assert req(b + "/api/models/pair.safetensors/shape?tensor=only_st")[0] == 200
+        assert req(b + "/api/models/pair.gguf/shape?tensor=only_st")[0] == 404
+        st, data, h = raw(b + "/api/models/pair.safetensors/render.png?tensor=only_st")
+        assert st == 200 and data.startswith(b"\x89PNG")
+        assert req(b + "/api/models/pair.gguf/render.png?tensor=only_st")[0] == 404
+        for ep in ("tensors", "shape", "render.png?tensor=only_st"):
+            st, body, _ = req(b + f"/api/models/pair/{ep}" if "?" not in ep else b + f"/api/models/pair/{ep}")
+            assert st == 404 and body == {"error": "unknown model"}
+        assert req(b + "/api/models/solo/tensors")[0] == 200
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
+
+
+def test_ids_stable_and_collision(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    for n in ("a.gguf.safetensors", "a.safetensors"):
+        write_st(d / n, [(n, A)])
+    write_gguf(d / "a.gguf")
+    ids = assign_ids(d)
+    assert sorted(ids) == ["a.gguf", "a.gguf.safetensors", "a.safetensors"]
+    assert all(k == v.name for k, v in ids.items())
+    assert list(assign_ids(d)) == list(ids)
+    srv, t, b = _serve(d)
+    try:
+        first = req(b + "/api/models")[1]
+        assert req(b + "/api/models")[1] == first
+        st, rows, _ = req(b + "/api/models/a.gguf.safetensors/tensors")
+        assert st == 200 and rows[0]["name"] == "a.gguf.safetensors"
+        assert req(b + "/api/models/a/tensors")[0] == 404
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
+    srv2 = make_server(d, 0)
+    srv2.server_close()
+    assert list(assign_ids(srv2.models_dir)) == list(ids)
 
 
 def _http(base, method, path):
