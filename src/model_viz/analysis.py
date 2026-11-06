@@ -143,11 +143,19 @@ def spearman(x: Sequence[float], y: Sequence[float]) -> float | None:
     return pearson(_rank(x), _rank(y))
 
 
+def ids_for_paths(files: Iterable[Path]) -> dict[str, Path]:
+    """id -> file: stem if unique among files and not equal to any file name, else full name."""
+    files = list(files)
+    names = {p.name for p in files}
+    counts: dict[str, int] = {}
+    for p in files:
+        counts[p.stem] = counts.get(p.stem, 0) + 1
+    return {(p.stem if counts[p.stem] == 1 and p.stem not in names else p.name): p for p in files}
+
+
 def correlations(models: Iterable[Path], benchmarks: dict[str, dict[str, float]]) -> list[dict]:
-    paths: dict[str, Path] = {}
-    for p in sorted(models, key=lambda q: q.name):
-        if p.stem in benchmarks:
-            paths.setdefault(p.stem, p)
+    ids = ids_for_paths(sorted(models, key=lambda q: q.name))
+    paths = {i: p for i, p in ids.items() if i in benchmarks}
     desc: dict[str, dict[str, float]] = {}
     for stem, p in paths.items():
         d = descriptors(p)

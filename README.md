@@ -20,3 +20,10 @@ Python 3.11+. See `AGENTS.md` for conventions.
 ### Correlation endpoint shapes
 
 `GET /api/analysis/correlation` returns a bare JSON list of rows when `benchmarks.json` exists (even if empty/invalid → `[]`). If the file is missing it returns `{"reason": "benchmarks.json missing ...", "rows": []}`.
+
+## Model ids
+
+- Only top-level `*.safetensors` / `*.gguf` regular files in `--models-dir` are listed; subdirectories and symlinks are ignored.
+- A model's id is its file stem when that stem is unique among listed files and not equal to any listed file name; otherwise it is the full file name. `solo.safetensors` -> `solo`; `b.gguf` + `b.safetensors` -> `b.gguf`, `b.safetensors`.
+- A bare `b` returns 404 when both `b.gguf` and `b.safetensors` exist; the error lists the candidates (`unknown model; did you mean: b.gguf, b.safetensors`).
+- Top-level keys in `benchmarks.json` are model ids by the same rule (use `"b.gguf"` and `"b.safetensors"` for such a pair).

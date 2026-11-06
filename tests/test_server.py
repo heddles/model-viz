@@ -519,7 +519,12 @@ def test_same_stem_pair_ids(tmp_path):
         assert st == 200 and data.startswith(b"\x89PNG")
         assert req(b + "/api/models/pair.gguf/render.png?tensor=only_st")[0] == 404
         for ep in ("tensors", "shape", "render.png?tensor=only_st"):
-            st, body, _ = req(b + f"/api/models/pair/{ep}" if "?" not in ep else b + f"/api/models/pair/{ep}")
+            st, body, _ = req(b + f"/api/models/pair/{ep}")
+            assert st == 404
+            assert body == {"error": "unknown model; did you mean: pair.gguf, pair.safetensors"}
+            st, body, _ = req(b + f"/api/models/nope/{ep}")
+            assert st == 404 and body == {"error": "unknown model"}
+            st, body, _ = req(b + f"/api/models/solo.x/{ep}")
             assert st == 404 and body == {"error": "unknown model"}
         assert req(b + "/api/models/solo/tensors")[0] == 200
     finally:
