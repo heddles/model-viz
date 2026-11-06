@@ -404,9 +404,29 @@ class Bf16Values:
         bits = np.asarray(self._st.take(idx)).astype(np.uint32) << 16
         return bits.view(np.float32)
 
+    def count_nonfinite(self) -> int:
+        bad = 0
+        for i in range(0, self.size, STATS_CHUNK):
+            bad += int((~np.isfinite(_to_f64(np.asarray(self._st[i : i + STATS_CHUNK]), "BF16"))).sum())
+        return bad
+
     def __array__(self, dtype=None, copy=None):
         out = (np.asarray(self._st).astype(np.uint32) << 16).view(np.float32)
         return out if dtype is None else out.astype(dtype)
+
+
+def count_nonfinite(values: Any) -> int:
+    """NaN + ±inf count over the whole tensor, scanned in STATS_CHUNK chunks."""
+    if isinstance(values, Bf16Values):
+        return values.count_nonfinite()
+    bad = 0
+    bad = 0
+    if not isinstance(values, np.ndarray) and not hasattr(values, "__array__"):
+        return 0  # opaque gather-only object: cannot be scanned without extra gathers
+    flat = np.asarray(values).reshape(-1)
+    for i in range(0, int(flat.size), STATS_CHUNK):
+        bad += int((~np.isfinite(flat[i : i + STATS_CHUNK].astype(np.float64))).sum())
+    return bad
 
 
 def _lazy_values(dtype: str, storage: np.ndarray):

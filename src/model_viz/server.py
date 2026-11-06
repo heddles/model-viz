@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from model_viz.render import render_png
-from model_viz.shape import model_shape, tensor_points
+from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, read_benchmarks
 from model_viz.readers import (
     gguf_tensor_count,
@@ -158,7 +158,7 @@ def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
             raise ApiError(422, f"cannot read model: {exc}") from exc
         if found is None:
             raise ApiError(404, "unknown tensor")
-        out.append({"name": name, "points": tensor_points(*found)})
+        out.append(tensor_entry(name, *found))
     return 200, {"tensors": out}
 
 
