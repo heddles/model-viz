@@ -18,9 +18,9 @@ def test_view(base):  # noqa: F811
     assert st == 200
     assert h["Content-Type"] == "text/html; charset=utf-8"
     assert len(body.encode()) > 200
-    assert 'href="/api/models/good/tensors"' in body and ">good</a>" in body
+    assert 'href="/view/good"' in body and ">good</a>" in body
     for i in ("bad", "g1", "empty"):
-        assert f'href="/api/models/{i}/tensors"' not in body
+        assert f'href="/view/{i}"' not in body
         assert f"<li>{i} <span class=\"unreadable\">(unreadable:" in body
 
 
@@ -37,8 +37,8 @@ def test_view_empty_vs_valid(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
-    assert 'href="/api/models/ok/tensors"' in body
-    assert "empty" in body and "unreadable" in body and "/api/models/empty/" not in body
+    assert 'href="/view/ok"' in body
+    assert "empty" in body and "unreadable" in body and "/view/empty" not in body
 
 
 def test_shared_stem_uses_resolved_entry(tmp_path):
@@ -46,7 +46,10 @@ def test_shared_stem_uses_resolved_entry(tmp_path):
     from tests.test_server import A, write_st
     write_st(tmp_path / "m.safetensors", [("a", A)])
     (tmp_path / "m.gguf").write_bytes(b"GGUF")
-    assert view_entries(tmp_path) == [{"id": "m"}]
+    from model_viz.server import resolve
+    ids = {e["id"] for e in view_entries(tmp_path)}
+    assert ids == {"m.safetensors", "m.gguf"}
+    assert all(resolve(tmp_path, i) is not None for i in ids)
 
 
 def test_view_post(base):  # noqa: F811
@@ -56,8 +59,8 @@ def test_view_post(base):  # noqa: F811
 
 def test_escape():
     out = render_index([{"id": "a<b&c"}, {"id": "x/y"}])
-    assert "a&lt;b&amp;c" in out and "a%3Cb%26c/tensors" in out
-    assert "x%2Fy/tensors" in out and "a<b" not in out
+    assert "a&lt;b&amp;c" in out and "/view/a%3Cb%26c" in out
+    assert "/view/x%2Fy" in out and "a<b" not in out
 
 
 def test_empty():
@@ -69,4 +72,75 @@ def test_error_escaped_no_link():
     out = render_index([{"id": "a<b>", "error": "bad <b> thing"}, {"id": "ok"}])
     assert "<b>" not in out and "a&lt;b&gt;" in out and "bad &lt;b&gt; thing" in out
     assert "unreadable" in out and "a%3Cb%3E" not in out
-    assert '<a href="/api/models/ok/tensors">ok</a>' in out
+    assert '<a href="/view/ok">ok</a>' in out
+
+
+def _local(tmp_path, files):
+    import threading
+    from model_viz.server import make_server
+    from tests.test_server import write_st
+    for n, t in files.items():
+        if t is None:
+            (tmp_path / n).write_bytes(b"GGUF")
+        else:
+            write_st(tmp_path / n, t)
+    srv = make_server(tmp_path, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
+def test_view_model_page(base):  # noqa: F811
+    st, body, h = get(base + "/view/good")
+    assert st == 200 and h["Content-Type"] == "text/html; charset=utf-8"
+    for n in ("a", "b"):
+        assert f'<img src="/api/models/good/render.png?tensor={n}"' in body
+    assert "float" in body.lower() or "F32" in body
+    assert "2×3" in body and "<td>2</td>" in body or "2×3" in body
+
+
+def test_view_model_quoting(tmp_path):
+    srv, url = _local(tmp_path, {"my model.safetensors": [("layer/0 w<x>", [1.0, 2.0])]})
+    try:
+        st, body, _ = get(url + "/view/my%20model")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert st == 200
+    assert 'src="/api/models/my%20model/render.png?tensor=layer%2F0%20w%3Cx%3E"' in body
+    assert "layer/0 w&lt;x&gt;" in body and "<x>" not in body
+
+
+def test_view_suffixed_id(tmp_path):
+    from tests.test_server import A
+    srv, url = _local(tmp_path, {"m.safetensors": [("a", A)], "m.gguf": None})
+    try:
+        _, idx, _ = get(url + "/view")
+        st, _, _ = get(url + "/view/m.safetensors")
+        st2, _, _ = get(url + "/view/m.gguf")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert 'href="/view/m.safetensors"' in idx and "<li>m.gguf " in idx
+    assert st == 200 and st2 == 422
+
+
+def test_view_model_errors(base):  # noqa: F811
+    for path, want in (("bad", 422), ("empty", 422), ("nope", 404), ("%3Cscript%3E", 404)):
+        st, body, h = get(f"{base}/view/{path}")
+        assert st == want and h["Content-Type"].startswith("text/html")
+        assert "<script>" not in body
+        st, body, _ = get(f"{base}/view/{path}", "HEAD")
+        assert st == want and body == ""
+
+
+def test_view_model_cache(tmp_path):
+    from tests.test_server import A
+    srv, url = _local(tmp_path, {"good.safetensors": [("a", A)]})
+    try:
+        get(url + "/view/good")
+        get(url + "/api/models/good/tensors")
+        n = len(srv.stats_cache)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert n == 1
