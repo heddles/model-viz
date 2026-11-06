@@ -130,12 +130,15 @@ def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
-    # An empty ?tensor= counts as absent, matching h_render.
-    name = parse_qs(urlsplit(handler.path).query).get("tensor", [""])[0]
+    # A present-but-empty ?tensor= is a client error; only a missing key means "all tensors".
+    vals = parse_qs(urlsplit(handler.path).query, keep_blank_values=True).get("tensor")
+    name = None if vals is None else vals[0]
     path = resolve(handler.server.models_dir, unquote(m.group(1)))
     if path is None:
         raise ApiError(404, "unknown model")
-    if not name:
+    if name == "":
+        raise ApiError(400, "missing tensor parameter")
+    if name is None:
         try:
             result = model_shape(path)
         except (ValueError, OSError) as exc:

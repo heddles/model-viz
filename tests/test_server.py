@@ -411,7 +411,7 @@ def _shape_checks(b, mid, names):
     st, body, h = req(b + f"/api/models/{mid}/shape?tensor=nope")
     assert st == 404 and "error" in body and h.get_content_type() == "application/json"
     st, empty, _ = req(b + f"/api/models/{mid}/shape?tensor=")
-    assert st == 200 and empty == full
+    assert st == 400 and "tensor" in empty["error"]
     return full
 
 
