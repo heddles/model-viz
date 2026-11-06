@@ -124,6 +124,14 @@ class HtmlBody(str):
     """Marks a handler payload as HTML rather than JSON."""
 
 
+class Redirect(str):
+    """Marks a handler payload as a redirect; the string is the Location."""
+
+
+def h_root(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    return 302, Redirect("/view")
+
+
 def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
     ids = list(dict.fromkeys(p.stem for p in list_models(handler.server.models_dir)))
     return 200, HtmlBody(render_index(ids))
@@ -182,6 +190,7 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
 ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models$"), h_models),
     ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
+    ("GET", re.compile(r"^/$"), h_root),
     ("GET", re.compile(r"^/view$"), h_view),
     ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
@@ -215,6 +224,12 @@ class Handler(BaseHTTPRequestHandler):
     def _send_html(self, status: int, text: str) -> None:
         self._send_bytes(status, text.encode("utf-8"), b"text/html; charset=utf-8")
 
+    def _send_redirect(self, status: int, location: str) -> None:
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _send_bytes(self, status: int, body: bytes, ctype: bytes) -> None:
         self.send_response(status)
         self.send_header("Content-Type", ctype.decode())
@@ -234,7 +249,9 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 if method == self.command:
                     status, payload = fn(self, m)
-                    if isinstance(payload, HtmlBody):
+                    if isinstance(payload, Redirect):
+                        self._send_redirect(status, payload)
+                    elif isinstance(payload, HtmlBody):
                         self._send_html(status, payload)
                     elif isinstance(payload, tuple):
                         self._send_bytes(status, payload[1], payload[0])
