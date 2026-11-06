@@ -150,7 +150,15 @@ def test_shape_empty_tensor_web(web):
     st, body, _ = req(web + "/api/models/w/shape?tensor=")
     assert st == 400
     assert "tensor" in body["error"]
-    assert req(web + "/api/models/nope/shape?tensor=")[0] == 404
+    # The empty check runs before the model lookup.
+    assert req(web + "/api/models/nope/shape?tensor=")[0] == 400
+    assert req(web + "/api/models/nope/shape?tensor=a")[0] == 404
+
+
+def test_shape_repeated_with_blank_unchanged(web):
+    st, body, _ = req(web + "/api/models/w/shape?tensor=a&tensor=")
+    assert st == 200
+    assert [t["name"] for t in body["tensors"]] == ["a"]
 
 
 def test_shape_named_tensor_web(web):
