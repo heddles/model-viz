@@ -57,9 +57,10 @@ class ApiError(Exception):
         self.msg = msg
 
 
-def h_models(handler: "Handler", m: re.Match) -> tuple[int, object]:
+def model_entries(models_dir: Path) -> list[dict]:
+    """One /api/models entry per listed file (id, format, tensor_count or error)."""
     result = []
-    for p in list_models(handler.server.models_dir):
+    for p in list_models(models_dir):
         gguf = p.suffix == ".gguf"
         item: dict[str, object] = {"id": p.stem, "format": "gguf" if gguf else "safetensors"}
         try:
@@ -67,7 +68,23 @@ def h_models(handler: "Handler", m: re.Match) -> tuple[int, object]:
         except (ValueError, OSError) as exc:
             item["error"] = str(exc)
         result.append(item)
-    return 200, result
+    return result
+
+
+def view_entries(models_dir: Path) -> list[dict]:
+    """One entry per stem for /view. A shared stem is represented by the file
+    resolve() would pick (safetensors first), so it is unreadable only if that
+    file's entry has an error."""
+    chosen: dict[str, dict] = {}
+    for e in model_entries(models_dir):
+        cur = chosen.get(e["id"])
+        if cur is None or (cur["format"] != "safetensors" and e["format"] == "safetensors"):
+            chosen[e["id"]] = e
+    return [{"id": e["id"], **({"error": e["error"]} if "error" in e else {})} for e in chosen.values()]
+
+
+def h_models(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    return 200, model_entries(handler.server.models_dir)
 
 
 STATS_CACHE_SIZE = 8
@@ -133,8 +150,7 @@ def h_root(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
-    ids = list(dict.fromkeys(p.stem for p in list_models(handler.server.models_dir)))
-    return 200, HtmlBody(render_index(ids))
+    return 200, HtmlBody(render_index(view_entries(handler.server.models_dir)))
 
 
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
