@@ -33,7 +33,7 @@ def test_classify_values():
     assert classify("model.embed_tokens.weight") == (None, "embed")
     assert classify("output.weight") == (None, "output")
     assert classify("output_norm.weight") == (None, "norm")
-    assert classify("foo.bar") == (None, "other")
+    assert classify("foo.bar") == (None, None)
 
 
 def test_descriptors():
@@ -106,7 +106,7 @@ def test_endpoint(tmp_path):
         assert len(a["vector"]) == len(b["vector"]) == len(c["vector"]) and a["vector"] != b["vector"]
         s, n = get(base, "n/fingerprint")
         assert s == 200 and all(math.isfinite(v) for v in n["vector"])
-        assert n["tensors"][-1]["layer"] is None and n["tensors"][-1]["role"] == "other"
+        assert n["tensors"][-1]["layer"] is None and n["tensors"][-1]["role"] is None
         assert get(base, "nope/fingerprint")[0] == 404
         assert get(base, "bad/fingerprint")[0] == 422
     finally:

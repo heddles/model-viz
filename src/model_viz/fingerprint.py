@@ -28,8 +28,11 @@ _ROLES = [
 ]
 
 
-def classify(name: str) -> tuple[int | None, str]:
-    """(layer, role) from a HF or GGUF tensor name; (None, "other") if unrecognised."""
+def classify(name: str) -> tuple[int | None, str | None]:
+    """(layer, role) from a HF or GGUF tensor name; null role (and layer) if unrecognised.
+
+    "output" (lm_head/output.weight) is a deliberate extra role per GOAL.md.
+    """
     m = _LAYER.search(name)
     layer = int(m.group(1)) if m else None
     rest = name[m.end():] if m else name
@@ -43,7 +46,7 @@ def classify(name: str) -> tuple[int | None, str]:
             return None, "embed"
         if rest in ("lm_head.weight", "output.weight"):
             return None, "output"
-    return layer, "other"
+    return None, None
 
 
 def _f(x: float) -> float:
@@ -154,7 +157,7 @@ def build_vector(tensors: list[dict]) -> list[float]:
     """99 numbers: 11 roles x 9, aggregated across layers, so the length never varies."""
     vec: list[float] = []
     for role in ROLE_ORDER:
-        ts = [t for t in tensors if t["role"] == role]
+        ts = [t for t in tensors if (t["role"] or "other") == role]
         if not ts:
             vec.extend([0.0] * 9)
             continue
