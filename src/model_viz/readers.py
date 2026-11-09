@@ -13,6 +13,8 @@ from typing import Any
 
 import numpy as np
 
+from model_viz.sharded import is_index, read_weight_map, shard_plan
+
 MAX_HEADER_BYTES = 100 * 1024 * 1024
 
 # dtype name -> (bytes per element, numpy dtype used to decode; None for BF16)
@@ -191,8 +193,26 @@ def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], in
     return entries
 
 
+def _check_allow(entries, allow: frozenset[str] | None) -> None:
+    if allow is None:
+        return
+    missing = allow - {e[0] for e in entries}
+    if missing:
+        raise ValueError(f"tensor {sorted(missing)[0]!r} listed in index is missing from shard")
+
+
+def _mapped_any(path, only: str | None = None):
+    if is_index(path):
+        for shard, names in shard_plan(Path(path)):
+            if only is not None and only not in names:
+                continue
+            yield from _mapped_safetensors(shard, only=only, allow=names)
+    else:
+        yield from _mapped_safetensors(path, only=only)
+
+
 def _mapped_safetensors(
-    path: str | os.PathLike[str], only: str | None = None
+    path: str | os.PathLike[str], only: str | None = None, allow: frozenset[str] | None = None
 ) -> Iterator[tuple[str, str, tuple[int, ...], np.ndarray]]:
     """Yield (name, dtype, shape, storage) in file order; storage is a read-only
     1-D memmap (uint16 for BF16). With ``only``, other tensors are never mapped."""
@@ -200,8 +220,11 @@ def _mapped_safetensors(
         file_size = os.fstat(f.fileno()).st_size
         entries = _parse_header(f, file_size)
         base = f.tell()
+    _check_allow(entries, allow)
     for name, dtype, shape, start, end in entries:
         if only is not None and name != only:
+            continue
+        if allow is not None and name not in allow:
             continue
         itemsize, np_dtype = _DTYPES[dtype]
         np_dtype = np_dtype or "<u2"
@@ -221,12 +244,14 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
 
     Raises ValueError for malformed or unsafe files.
     """
-    for name, dtype, shape, st in _mapped_safetensors(path):
+    for name, dtype, shape, st in _mapped_any(path):
         yield _stats_array(name, dtype, shape, st)
 
 
 def safetensors_tensor_count(path: str | os.PathLike[str]) -> int:
     """Count tensors from the header only; reads no tensor data. Raises ValueError/OSError."""
+    if is_index(path):
+        return len(tensor_names(path))
     with Path(path).open("rb") as f:
         return len(_parse_header(f, os.fstat(f.fileno()).st_size))
 
@@ -442,7 +467,7 @@ def read_values(path: str | os.PathLike[str]) -> Iterator[tuple[str, tuple[int, 
         for name, dtype, shape, raw in _raw_gguf(path):
             yield name, shape, _decode(raw, dtype)
     else:
-        for name, dtype, shape, st in _mapped_safetensors(path):
+        for name, dtype, shape, st in _mapped_any(path):
             yield name, shape, _lazy_values(dtype, st)
 
 
@@ -453,7 +478,14 @@ def read_tensor(path: str | os.PathLike[str], name: str) -> tuple[tuple[int, ...
             if n == name:
                 return shape, _decode(raw, dtype)
         return None
-    for _, dtype, shape, st in _mapped_safetensors(path, only=name):
+    if is_index(path):
+        shard = read_weight_map(Path(path)).get(name)
+        if shard is None:
+            return None
+        gen = _mapped_safetensors(Path(path).parent / shard, only=name, allow=frozenset([name]))
+    else:
+        gen = _mapped_safetensors(path, only=name)
+    for _, dtype, shape, st in gen:
         return shape, _lazy_values(dtype, st)
     return None
 
@@ -466,6 +498,14 @@ def gguf_tensor_count(path: str | os.PathLike[str]) -> int:
 
 def tensor_names(path: str | os.PathLike[str]) -> list[str]:
     """Tensor names in file order, from the header only. Raises ValueError/OSError."""
+    if is_index(path):
+        out: list[str] = []
+        for shard, names in shard_plan(Path(path)):
+            with shard.open("rb") as f:
+                entries = _parse_header(f, os.fstat(f.fileno()).st_size)
+            _check_allow(entries, names)
+            out.extend(e[0] for e in entries if e[0] in names)
+        return out
     with Path(path).open("rb") as f:
         size = os.fstat(f.fileno()).st_size
         if Path(path).suffix == ".gguf":

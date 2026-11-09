@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from model_viz.sharded import is_index, model_stem, path_signature, referenced_names
 from model_viz.render import render_png
 from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, ids_for_paths, read_benchmarks
@@ -37,9 +38,13 @@ def list_models(models_dir: Path) -> list[Path]:
     except OSError:
         return []
     for p in entries:
-        if p.suffix in (".safetensors", ".gguf") and p.is_file() and not p.is_symlink():
+        if (p.suffix in (".safetensors", ".gguf") or is_index(p)) and p.is_file() and not p.is_symlink():
             out.append(p)
-    return out
+    hidden: set[str] = set()
+    for p in out:
+        if is_index(p):
+            hidden |= referenced_names(p)
+    return [p for p in out if p.name not in hidden]
 
 
 def assign_ids(models_dir: Path) -> dict[str, Path]:
@@ -58,7 +63,7 @@ def resolve_or_404(models_dir: Path, model_id: str) -> Path:
     p = ids.get(model_id)
     if p is not None:
         return p
-    cands = sorted(i for i, q in ids.items() if q.stem == model_id)
+    cands = sorted(i for i, q in ids.items() if model_stem(q) == model_id)
     if len(cands) >= 2:
         raise ApiError(404, "unknown model; did you mean: " + ", ".join(cands))
     raise ApiError(404, "unknown model")
@@ -135,8 +140,7 @@ def _load_rows(server, path: Path) -> list[dict]:
     reader = read_gguf if path.suffix == ".gguf" else read_safetensors
     cache = server.stats_cache
     try:
-        st = path.stat()  # signature taken before reading
-        key = (str(path.resolve()), st.st_mtime_ns, st.st_size)
+        key = (str(path.resolve()), path_signature(path))  # signature taken before reading
         rows = cache.get(key)
         if rows is None:
             rows = list(reader(path))  # fully computed before any byte is sent
