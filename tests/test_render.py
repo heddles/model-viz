@@ -109,3 +109,90 @@ def test_gguf_render_errors(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---- G10: filled, shaded height-field ----
+import time
+import zlib
+
+import numpy as np
+
+
+def decode(png):
+    w, h = struct.unpack(">II", png[16:24])
+    pos, idat = 8, b""
+    while pos < len(png):
+        n = struct.unpack(">I", png[pos : pos + 4])[0]
+        if png[pos + 4 : pos + 8] == b"IDAT":
+            idat += png[pos + 8 : pos + 8 + n]
+        pos += 12 + n
+    raw = np.frombuffer(zlib.decompress(idat), np.uint8).reshape(h, 1 + w * 3)
+    assert (raw[:, 0] == 0).all()
+    return raw[:, 1:].reshape(h, w, 3)
+
+
+def ramp():
+    n = 128
+    return [[i / (n - 1), j / (n - 1), (i + j) / (2 * (n - 1)) * 0.05] for i in range(n) for j in range(n)]
+
+
+def bias():
+    return [[0.0, i / 255, 0.02 * np.sin(i / 20)] for i in range(256)]
+
+
+def ink(img):
+    flat = img.reshape(-1, 3)
+    return flat[(flat != 255).any(axis=1)]
+
+
+def bbox(img):
+    m = (img != 255).any(axis=2)
+    r, c = np.where(m)
+    return r.max() - r.min() + 1, c.max() - c.min() + 1, m
+
+
+def test_size_ihdr():
+    for pts in (ramp(), bias(), [[0.5, 0.5, 0.0]], [], [[float("nan"), 2.0, 5.0]]):
+        w, h = struct.unpack(">II", render_png(pts)[16:24])
+        assert w >= 256 and h >= 256
+
+
+def test_surface_filled():
+    img = decode(render_png(ramp()))
+    h, w, m = bbox(img)
+    assert h >= 64 and w >= 64
+    assert m.sum() / (h * w) >= 0.9
+
+
+def test_ribbon_for_1d():
+    h, w, _ = bbox(decode(render_png(bias())))
+    assert h >= 16 and w >= 16
+
+
+def _levels(pts):
+    k = ink(decode(render_png(pts)))
+    q = [tuple(r) for r in (k >> 4)]
+    _, counts = np.unique(np.array(q), axis=0, return_counts=True)
+    top2 = np.sort(counts)[::-1][:2].sum() / len(q)
+    return len(counts), top2
+
+
+def test_colour_levels():
+    n, top2 = _levels(ramp())
+    assert n >= 8 and top2 <= 0.8
+    n, top2 = _levels(bias())
+    assert n >= 3 and top2 <= 0.8
+
+
+def test_grid_with_holes():
+    pts = [p for k, p in enumerate(ramp()) if k % 10 != 3 and not (p[0] < 0.02)]
+    h, w, _ = bbox(decode(render_png(pts)))
+    assert h >= 64 and w >= 64
+
+
+def test_deterministic_and_fast():
+    pts = ramp()
+    t0 = time.monotonic()
+    a = render_png(pts)
+    assert time.monotonic() - t0 < 1.0
+    assert a == render_png(pts)
