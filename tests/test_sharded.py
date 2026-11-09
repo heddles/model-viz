@@ -232,3 +232,29 @@ def test_read_tensor_correct_shard(tmp_path):
     shape, vals = read_tensor(idx, "b")
     assert shape == (1,) and float(np.asarray(vals)[0]) == 5.0
     assert read_tensor(idx, "x") is None
+
+
+def test_missing_shard_hides_survivor(mk):
+    d = mk.dir
+    write_st(d / "a.safetensors", [("q", [1.0])])
+    write_index(d, {"q": "a.safetensors", "r": "b.safetensors"})
+    _, ents = mk().js("/api/models")
+    assert [e["id"] for e in ents] == ["m"]
+    assert "error" in ents[0]
+
+
+def test_mixed_index_hides_valid_shard(mk):
+    d = mk.dir
+    write_st(d / "a.safetensors", [("q", [1.0])])
+    write_index(d, {"q": "a.safetensors", "r": "../evil.safetensors"})
+    _, ents = mk().js("/api/models")
+    assert [e["id"] for e in ents] == ["m"]
+    assert "error" in ents[0]
+
+
+def test_subdir_name_not_hidden(mk):
+    d = mk.dir
+    write_st(d / "s1.safetensors", [("q", [1.0])])
+    write_index(d, {"q": "sub/s1.safetensors"})
+    _, ents = mk().js("/api/models")
+    assert {e["id"] for e in ents} == {"m", "s1"}

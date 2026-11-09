@@ -12,6 +12,8 @@ from model_viz.readers import count_nonfinite, read_values
 MAX_POINTS = 16384
 GRID = 128
 BIG = 1e30
+Z_SCALE = 1e-3  # fixed absolute symlog scale (no per-tensor normalisation)
+Z_CAP = 1e3
 
 
 def _grid_indices(rows: int, cols: int) -> tuple[np.ndarray, np.ndarray]:
@@ -55,7 +57,7 @@ def sample_tensor(shape: tuple[int, ...], values: Any) -> tuple[list[list[float]
     if s_vals.size == 0:
         return [[0.0, 0.0, 0.0]], bad
     s_vals = np.clip(s_vals, -BIG, BIG)
-    z = np.sign(s_vals) * np.log1p(np.abs(s_vals)) / np.log1p(BIG)  # absolute magnitude
+    z = np.sign(s_vals) * np.log1p(np.minimum(np.abs(s_vals), Z_CAP) / Z_SCALE) / np.log1p(Z_CAP / Z_SCALE)
     x, y = xs, ys
     arr = np.stack([x, y, z], axis=1).astype(np.float64)
     arr = np.where(np.isfinite(arr), arr, 0.0)

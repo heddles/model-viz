@@ -30,7 +30,7 @@ def _plain_basename(v: object) -> bool:
     )
 
 
-def _parse_index(index: Path) -> dict[str, str]:
+def _load_weight_map(index: Path) -> dict:
     try:
         st = os.lstat(index)
     except OSError as exc:
@@ -54,6 +54,11 @@ def _parse_index(index: Path) -> dict[str, str]:
     wm = doc.get("weight_map")
     if not isinstance(wm, dict) or not wm:
         raise ValueError("index needs a non-empty weight_map object")
+    return wm
+
+
+def _parse_index(index: Path) -> dict[str, str]:
+    wm = _load_weight_map(index)
     for k, v in wm.items():
         if not isinstance(v, str):
             raise ValueError(f"weight_map value for {k!r} must be a string")
@@ -90,12 +95,12 @@ def shard_plan(index: Path) -> list[tuple[Path, frozenset[str]]]:
 
 
 def referenced_names(index: Path) -> set[str]:
-    """Shard file names a valid-looking index references; any error -> empty set."""
+    """Plain shard file names a syntactically valid index names, even if validation fails."""
     try:
-        read_weight_map(index)
-        return set(_parse_index(Path(index)).values())
+        wm = _load_weight_map(Path(index))
     except (ValueError, OSError):
         return set()
+    return {v for v in wm.values() if _plain_basename(v)}
 
 
 def path_signature(path: Path) -> tuple:
