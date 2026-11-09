@@ -28,10 +28,12 @@ Python 3.11+. See `AGENTS.md` for conventions.
 - Missing or empty `tensor` -> `400` with JSON `{"error": "missing tensor parameter", "tensors": [...]}`; `tensors` lists up to 50 tensor names in file order, and `"truncated": true` is added only when the model has more than 50.
 - Unknown `tensor` -> `404` with JSON `{"error": "unknown tensor"}`.
 - Unknown model -> `404`; unreadable model file -> `422`.
+- Other query parameters (for example `size`) are ignored; the image size is fixed.
 
 ## Model ids
 
 - Only top-level `*.safetensors` / `*.gguf` regular files in `--models-dir` are listed; subdirectories and symlinks are ignored.
 - A model's id is its file stem when that stem is unique among listed files and not equal to any listed file name; otherwise it is the full file name. `solo.safetensors` -> `solo`; `b.gguf` + `b.safetensors` -> `b.gguf`, `b.safetensors`.
 - A bare `b` returns 404 when both `b.gguf` and `b.safetensors` exist; the error lists the candidates (`unknown model; did you mean: b.gguf, b.safetensors`).
+- An id with an extension is only valid when the stem collides (then the id is the full file name): `ok.safetensors` -> `404` when `ok` is the only `ok.*` file, while `ok` -> `200`.
 - Top-level keys in `benchmarks.json` are model ids by the same rule (use `"b.gguf"` and `"b.safetensors"` for such a pair).
