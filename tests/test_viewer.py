@@ -191,7 +191,8 @@ def test_3d_escaping_and_empty(tmp_path):
         assert "<b>" not in body
         assert f'data-model="{quote(mid, safe="")}"' in body
         st, body, _ = get(b + "/view/none")
-        assert "<canvas" not in body and "No tensors." in body
+        assert 'id="gl"' not in body and "No tensors." in body
+        assert 'id="sculpture-gl"' in body
     finally:
         srv.shutdown()
         srv.server_close()
@@ -217,3 +218,19 @@ def test_static_js(base):  # noqa: F811
     root = Path(__file__).parent.parent
     assert (root / "src/model_viz/static/viewer.js").exists()
     assert "static/*.js" in (root / "pyproject.toml").read_text()
+
+
+def test_sculpture_section_and_static(tmp_path):
+    srv, url = _local(tmp_path, {"my model.safetensors": [("a", [1.0])], "e.safetensors": []})
+    try:
+        st, body, _ = get(url + "/view/my%20model")
+        _, empty, _ = get(url + "/view/e")
+        st2, js, _ = get(url + "/static/sculpture.js")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert st == 200 and st2 == 200 and "sculpture-status" in js
+    assert '<canvas id="sculpture-gl"' in body and 'data-model="my%20model"' in body
+    assert "<h2>Model sculpture</h2>" in body and 'id="sculpture-status"' in body
+    assert '<script src="/static/sculpture.js"' in body
+    assert 'id="sculpture-gl"' in empty
