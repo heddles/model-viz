@@ -154,8 +154,66 @@ def test_styled_cards_large_images():
              "l2_norm": 2.0, "zero_fraction": 0.0, "nonfinite_count": 0}]
     for page in (render_index([]), render_model("s1", rows)):
         assert "<style" in page
-        assert "http://" not in page.replace("http://www.w3.org", "") and "<script" not in page
+        assert "http://" not in page.replace("http://www.w3.org", "")
+        assert "<script" not in page or '<script src="/static/viewer.js"' in page
     page = render_model("s1", rows)
     assert '<section class="tensor">' in page and "<h2>w&lt;1&gt;</h2>" in page
     assert "render.png" in page and "image-rendering:pixelated" in page
     assert int(re.search(r"section\.tensor img\{[^}]*?width:(\d+)px", page).group(1)) >= 256
+
+
+def test_3d_markup(base):  # noqa: F811
+    import re
+    st, body, _ = get(base + "/view/good")
+    assert st == 200
+    assert "<canvas" in body and '<script src="/static/viewer.js"' in body
+    assert body.count("<option") == 2
+    for tag in re.findall(r"<script[^>]*src=\"([^\"]*)\"", body):
+        assert tag.startswith("/") and "://" not in tag
+    assert "https://" not in body and "http://" not in body
+
+
+def test_3d_escaping_and_empty(tmp_path):
+    import threading
+    from urllib.parse import quote
+    from model_viz.server import make_server
+    from tests.test_server import A, write_st
+    mid = "my model%1"
+    write_st(tmp_path / f"{mid}.safetensors", [('a<b>"&', A)])
+    write_st(tmp_path / "none.safetensors", [])
+    srv = make_server(tmp_path, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        b = f"http://127.0.0.1:{srv.server_address[1]}"
+        st, body, _ = get(b + "/view/" + quote(mid, safe=""))
+        assert st == 200
+        assert "<option value=\"a&lt;b&gt;&quot;&amp;\">" in body
+        assert "<b>" not in body
+        assert f'data-model="{quote(mid, safe="")}"' in body
+        st, body, _ = get(b + "/view/none")
+        assert "<canvas" not in body and "No tensors." in body
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_static_js(base):  # noqa: F811
+    import http.client
+    from pathlib import Path
+    st, body, h = get(base + "/static/viewer.js")
+    assert st == 200 and h["Content-Type"].startswith("application/javascript")
+    low = body.lower()
+    for s in ('getcontext("webgl")', "pointerdown", "pointermove", "pointerup", "/shape?tensor="):
+        assert s in low
+    st, body, _ = get(base + "/static/viewer.js", "HEAD")
+    assert st == 200 and body == ""
+    assert get(base + "/static/viewer.js", "POST")[0] == 405
+    host, port = base[len("http://"):].split(":")
+    for p in ("/static/../server.py", "/static/..%2fserver.py", "/static/nope.js", "/static/", "/static/viewer.js/"):
+        c = http.client.HTTPConnection(host, int(port))
+        c.request("GET", p)
+        assert c.getresponse().status == 404, p
+        c.close()
+    root = Path(__file__).parent.parent
+    assert (root / "src/model_viz/static/viewer.js").exists()
+    assert "static/*.js" in (root / "pyproject.toml").read_text()
