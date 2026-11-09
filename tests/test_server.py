@@ -601,3 +601,141 @@ def test_unchanged_post_view_and_json_404(base):
     assert st == 405 and "allow" in h
     st, h, _ = _http(base, "GET", "/nothing")
     assert st == 404 and h["content-type"] == "application/json"
+
+
+# ---- render.png cache ----
+from model_viz.server import RenderCache
+
+
+@pytest.fixture
+def rcache(tmp_path, monkeypatch):
+    d = tmp_path / "r"
+    d.mkdir()
+    calls = []
+    real = srvmod.render_png
+
+    def counting(pts):
+        calls.append(1)
+        return real(pts)
+
+    monkeypatch.setattr(srvmod, "render_png", counting)
+    srv = make_server(d, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield d, f"http://127.0.0.1:{srv.server_address[1]}", calls, srv
+    srv.shutdown()
+    srv.server_close()
+
+
+W = [[1.0, 2.0, 0.0], [5.0, -1.0, 3.0]]
+
+
+def test_render_cached_once(rcache):
+    d, url, calls, _ = rcache
+    write_st(d / "m.safetensors", [("w", W)])
+    u = url + "/api/models/m/render.png?tensor=w"
+    assert body(u) == body(u) and len(calls) == 1
+
+
+def test_render_size_change_invalidates(rcache):
+    d, url, calls, _ = rcache
+    write_st(d / "m.safetensors", [("w", W)])
+    u = url + "/api/models/m/render.png?tensor=w"
+    body(u)
+    write_st(d / "m.safetensors", [("w", W), ("z", [1.0])])
+    body(u)
+    assert len(calls) == 2
+
+
+def test_render_mtime_change_invalidates(rcache):
+    d, url, calls, _ = rcache
+    f = d / "m.safetensors"
+    write_st(f, [("w", W)])
+    u = url + "/api/models/m/render.png?tensor=w"
+    body(u)
+    st = f.stat()
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    body(u)
+    assert len(calls) == 2
+
+
+def test_render_x10_differs(rcache):
+    d, url, calls, _ = rcache
+    f = d / "m.safetensors"
+    write_st(f, [("w", W)])
+    u = url + "/api/models/m/render.png?tensor=w"
+    a = body(u)
+    write_st(f, [("w", np.array(W) * 10)])
+    st = f.stat()
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    assert body(u) != a and len(calls) == 2
+
+
+def test_render_sharded_shard_change(rcache):
+    d, url, calls, _ = rcache
+    write_st(d / "s1.safetensors", [("a", [1.0, 2.0])])
+    write_st(d / "s2.safetensors", [("b", [5.0, 6.0])])
+    (d / "m.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": "s1.safetensors", "b": "s2.safetensors"}}))
+    u = url + "/api/models/m/render.png?tensor=a"
+    body(u)
+    body(u)
+    assert len(calls) == 1
+    f = d / "s2.safetensors"
+    st = f.stat()
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+    body(u)
+    assert len(calls) == 2
+
+
+def test_render_errors_not_cached(rcache):
+    d, url, calls, srv = rcache
+    f = d / "m.safetensors"
+    f.write_bytes(b"garbage")
+    base_u = url + "/api/models/m/render.png"
+    assert status(base_u) == 422
+    assert status(base_u + "?tensor=w") == 422
+    write_st(f, [("w", W)])
+    assert status(base_u) == 400
+    assert status(base_u + "?tensor=nope") == 404
+    assert len(calls) == 0 and len(srv.render_cache) == 0
+    assert status(base_u + "?tensor=w") == 200 and len(calls) == 1
+
+
+def test_render_stat_failure_still_error(rcache):
+    d, url, calls, _ = rcache
+    write_st(d / "m.safetensors", [("w", W)])
+    (d / "m.safetensors").unlink()
+    assert status(url + "/api/models/m/render.png?tensor=w") == 404
+
+
+def test_render_cache_lru_unit():
+    c = RenderCache(2)
+    c.put(("p", 1, "a"), b"A")
+    c.put(("p", 1, "b"), b"B")
+    assert c.get(("p", 1, "a")) == b"A"  # refresh a
+    c.put(("p", 1, "c"), b"C")
+    assert c.get(("p", 1, "b")) is None
+    assert c.get(("p", 1, "a")) == b"A" and c.get(("p", 1, "c")) == b"C"
+    assert len(c) == 2
+
+
+def test_render_cache_bound_on_server(rcache):
+    d, url, calls, srv = rcache
+    srv.render_cache.maxsize = 1
+    write_st(d / "m.safetensors", [("w", W), ("v", W[0])])
+    uw, uv = (url + f"/api/models/m/render.png?tensor={t}" for t in "wv")
+    body(uw)
+    body(uv)
+    body(uw)
+    assert len(calls) == 3 and len(srv.render_cache) == 1
+
+
+def test_render_cache_threads(rcache):
+    d, url, calls, _ = rcache
+    write_st(d / "m.safetensors", [("w", W)])
+    u = url + "/api/models/m/render.png?tensor=w"
+    out = []
+    ts = [threading.Thread(target=lambda: out.append(body(u))) for _ in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert len(out) == 8 and len(set(out)) == 1
