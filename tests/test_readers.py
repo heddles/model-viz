@@ -1,11 +1,12 @@
 import json
+import math
 import struct
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from model_viz.readers import MAX_HEADER_BYTES, gguf_tensor_count, read_gguf, read_safetensors
+from model_viz.readers import MAX_HEADER_BYTES, STATS_CHUNK, Bf16Values, count_nonfinite, read_tensor, read_values, gguf_tensor_count, read_gguf, read_safetensors
 
 
 def write_st(path: Path, tensors: list[tuple[str, str, list[int], bytes]], header_override=None) -> Path:
@@ -77,8 +78,8 @@ def test_overlapping_offsets(tmp_path):
 
 
 def test_unsupported_dtype(tmp_path):
-    p = write_st(tmp_path / "d.safetensors", [("t", "F8_E4M3", [2], b"\0\0")])
-    with pytest.raises(ValueError, match="F8_E4M3"):
+    p = write_st(tmp_path / "d.safetensors", [("t", "F8_E4M3FNUZ", [2], b"\0\0")])
+    with pytest.raises(ValueError, match="F8_E4M3FNUZ"):
         list(read_safetensors(p))
 
 
@@ -255,3 +256,84 @@ def test_non_finite_stats_match_numpy(dtype, n):
     assert d["std"] == pytest.approx(f.std(), rel=1e-9)
     assert d["l2_norm"] == pytest.approx(np.sqrt((f * f).sum()), rel=1e-9)
     assert all(np.isfinite(d[k]) for k in ("mean", "std", "l2_norm"))
+
+
+def _ref(dtype, c):
+    s = -1.0 if c & 0x80 else 1.0
+    if dtype == "F8_E4M3":
+        e, m, mb, bias = (c >> 3) & 15, c & 7, 3, 7
+        if e == 15 and m == 7:
+            return math.nan
+    else:
+        e, m, mb, bias = (c >> 2) & 31, c & 3, 2, 15
+        if e == 31:
+            return s * math.inf if m == 0 else math.nan
+    if e == 0:
+        return s * math.ldexp(m, 1 - bias - mb)
+    return s * math.ldexp(m + (1 << mb), e - bias - mb)
+
+
+FP8 = ["F8_E4M3", "F8_E5M2"]
+
+
+@pytest.mark.parametrize("dt", FP8)
+def test_fp8_decode_all_codes(tmp_path, dt):
+    p = write_st(tmp_path / "f.safetensors", [("t", dt, [256], bytes(range(256)))])
+    got = np.asarray(read_tensor(p, "t")[1])
+    ref = np.array([_ref(dt, c) for c in range(256)])
+    np.testing.assert_array_equal(got, ref.astype(np.float32))
+    assert np.signbit(got[0x80]) and not np.signbit(got[0])
+    if dt == "F8_E4M3":
+        assert got[0x7E] == 448 and np.isnan(got[0x7F]) and np.isnan(got[0xFF]) and not np.isinf(got).any()
+    else:
+        assert got[0x7B] == 57344 and got[0x7C] == math.inf and got[0xFC] == -math.inf and np.isnan(got[0x7D])
+
+
+@pytest.mark.parametrize("dt", FP8)
+def test_fp8_stats(tmp_path, dt):
+    codes = [0x38, 0x80, 0x00, 0x7F, 0x7C, 0xB8]
+    p = write_st(tmp_path / "f.safetensors", [("t", dt, [6], bytes(codes))])
+    r = list(read_safetensors(p))[0]
+    vals = np.array([_ref(dt, c) for c in codes])
+    fin = vals[np.isfinite(vals)]
+    assert r["dtype"] == dt
+    assert r["nonfinite_count"] == int((~np.isfinite(vals)).sum())
+    assert r["mean"] == pytest.approx(fin.mean())
+    assert r["std"] == pytest.approx(fin.std())
+    assert r["l2_norm"] == pytest.approx(np.sqrt((fin**2).sum()))
+    assert r["zero_fraction"] == pytest.approx(2 / 6)
+
+
+@pytest.mark.parametrize("dt", FP8)
+def test_fp8_stats_chunked(tmp_path, dt):
+    pat = [0x38, 0x40, 0xC1, 0x7F, 0x7C, 0x00, 0x80, 0x05]
+    n = STATS_CHUNK * 2 + 5
+    data = bytes(pat[i % len(pat)] for i in range(n))
+    p = write_st(tmp_path / "f.safetensors", [("t", dt, [n], data)])
+    r = list(read_safetensors(p))[0]
+    vals = np.array([_ref(dt, c) for c in data])
+    fin = vals[np.isfinite(vals)]
+    assert r["nonfinite_count"] == n - fin.size
+    assert r["mean"] == pytest.approx(fin.mean())
+    assert r["std"] == pytest.approx(fin.std())
+    assert r["zero_fraction"] == pytest.approx((vals == 0).sum() / n)
+
+
+@pytest.mark.parametrize("dt", FP8)
+@pytest.mark.parametrize("size", [3, 5])
+def test_fp8_bad_size(tmp_path, dt, size):
+    p = write_st(tmp_path / "f.safetensors", [("t", dt, [4], bytes(size))])
+    with pytest.raises(ValueError):
+        list(read_safetensors(p))
+
+
+@pytest.mark.parametrize("dt", FP8)
+def test_fp8_lazy(tmp_path, dt):
+    p = write_st(tmp_path / "f.safetensors", [("t", dt, [256], bytes(range(256)))])
+    ref = np.array([_ref(dt, c) for c in range(256)], dtype=np.float32)
+    v = read_tensor(p, "t")[1]
+    w = list(read_values(p))[0][2]
+    for x in (v, w):
+        assert isinstance(x, Bf16Values) and x.size == 256
+        np.testing.assert_array_equal(x.take([0, 255, 126]), ref[[0, 255, 126]])
+        assert count_nonfinite(x) == int((~np.isfinite(ref)).sum())
