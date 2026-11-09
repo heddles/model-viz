@@ -202,3 +202,56 @@ def model_vector(entries: list[dict]) -> list[float]:
 def model_fingerprint(path) -> dict:
     entries = [tensor_entry(n, s, v) for n, s, v in read_values(path)]
     return {"version": FINGERPRINT_VERSION, "vector": model_vector(entries), "tensors": entries}
+
+
+UNMATCHED = 1.0  # cost of a tensor with no counterpart; about a x10 rms difference
+
+
+def tensor_distance(a: dict, b: dict) -> float:
+    """Mean of five non-negative terms (log10 rms, kurtosis, outlier fraction,
+    spectral decay, log profile) between two fingerprint `tensors` entries."""
+    da, db = a["descriptors"], b["descriptors"]
+    ka, kb = da["kurtosis"], db["kurtosis"]
+    pa, pb = np.asarray(a["profile"], dtype=np.float64), np.asarray(b["profile"], dtype=np.float64)
+    terms = [
+        abs(_lg(da["rms"]) - _lg(db["rms"])),
+        abs(ka - kb) / (1 + abs(ka) + abs(kb)),
+        abs(da["outlier_fraction"] - db["outlier_fraction"]),
+        abs((da["spectral_decay"] or 0.0) - (db["spectral_decay"] or 0.0)),
+        float(np.mean(np.abs(np.log10(np.maximum(pa, 0.0) + EPS) - np.log10(np.maximum(pb, 0.0) + EPS)))),
+    ]
+    return _safe(float(np.mean(terms)))
+
+
+def _groups(fp: dict) -> dict:
+    g: dict = {}
+    for t in fp["tensors"]:
+        g.setdefault((t["layer"], t["role"]), []).append(t)
+    for v in g.values():  # name-independent order, so HF and GGUF naming pair alike
+        v.sort(key=lambda t: (t["descriptors"]["rms"], t["descriptors"]["kurtosis"]))
+    return g
+
+
+def fingerprint_distance(fa: dict, fb: dict) -> float:
+    """Average per-tensor distance over tensors matched by (layer, role).
+    Tensors without a counterpart (either side) each count UNMATCHED (penalized,
+    not ignored). Two empty fingerprints are 0.0; one empty is UNMATCHED."""
+    ga, gb = _groups(fa), _groups(fb)
+    total, pairs, unmatched = 0.0, 0, 0
+    for key in set(ga) | set(gb):
+        xs, ys = ga.get(key, []), gb.get(key, [])
+        k = min(len(xs), len(ys))
+        total += sum(tensor_distance(x, y) for x, y in zip(xs, ys))
+        pairs += k
+        unmatched += len(xs) + len(ys) - 2 * k
+    n = pairs + unmatched
+    return 0.0 if n == 0 else _safe((total + UNMATCHED * unmatched) / n)
+
+
+def model_distances(fps: list[dict]) -> list[list[float]]:
+    n = len(fps)
+    m = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1, n):
+            m[i][j] = m[j][i] = fingerprint_distance(fps[i], fps[j])
+    return m

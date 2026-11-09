@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from model_viz.sharded import is_index, model_stem, path_signature, referenced_names
 from model_viz.render import render_png
-from model_viz.fingerprint import model_fingerprint
+from model_viz.fingerprint import model_distances, model_fingerprint
 from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, ids_for_paths, read_benchmarks
 from model_viz.readers import (
@@ -224,6 +224,17 @@ def h_fingerprint(handler: "Handler", m: re.Match) -> tuple[int, object]:
         raise ApiError(422, f"cannot read model: {exc}") from exc
 
 
+def h_distances(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    ids, fps, skipped = [], [], []
+    for mid, p in assign_ids(handler.server.models_dir).items():
+        try:
+            fps.append(model_fingerprint(p))
+            ids.append(mid)
+        except (ValueError, OSError) as exc:
+            skipped.append({"id": mid, "error": str(exc) or type(exc).__name__})
+    return 200, {"models": ids, "matrix": model_distances(fps), "skipped": skipped}
+
+
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
     # A present-but-empty ?tensor= is a client error; repeated names are
     # deduplicated, keeping request order, and blank entries among them are dropped.
@@ -314,6 +325,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/fingerprint$"), h_fingerprint),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
+    ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
     ("GET", re.compile(r"^/static/(viewer\.js)$"), h_static),
 ]
 
