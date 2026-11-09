@@ -1,4 +1,4 @@
-"""Server-rendered HTML pages (no JS, no external resources)."""
+"""Server-rendered HTML pages (one local script, no external resources)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ _CSS = (
     "td:first-child,th:first-child{text-align:left}"
     "section.tensor img{display:block;margin-top:.75rem;width:384px;max-width:100%;height:auto;"
     "image-rendering:crisp-edges;image-rendering:pixelated}"
+    "canvas#gl{display:block;max-width:100%;background:#10131a;border-radius:6px;touch-action:none;cursor:grab}"
 )
 
 
@@ -77,6 +78,20 @@ def render_model(model_id: str, rows: list[dict]) -> str:
     parts = [f"<h1>{e(model_id)}</h1>", '<p><a href="/view">Back to models</a></p>']
     if not rows:
         parts.append("<p>No tensors.</p>")
+    if rows:
+        opts = "\n".join(
+            f'<option value="{e(str(r.get("name", "")), quote=True)}">{e(str(r.get("name", "")))}</option>'
+            for r in rows
+        )
+        parts.append(
+            '<section class="viewer3d">\n<h2>3D view</h2>\n'
+            f'<label>Tensor <select id="tensor-select">\n{opts}\n</select></label>\n'
+            f'<canvas id="gl" width="720" height="480" data-model="{e(quote(model_id, safe=""), quote=True)}" '
+            'aria-label="3D view of the selected tensor"></canvas>\n'
+            '<p id="gl-status" role="status">Drag to rotate.</p>\n'
+            "<noscript>Enable JavaScript for the 3D view; the images below still work.</noscript>\n"
+            '</section>\n<script src="/static/viewer.js" defer></script>'
+        )
     for r in rows:
         name = str(r.get("name", ""))
         shape = r.get("shape") or []
