@@ -211,7 +211,7 @@ def test_finite_unchanged():
     pts, bad = sample_tensor((3, 4), v)
     f = v.reshape(-1).astype(np.float64)
     assert bad == 0
-    assert [p[2] for p in pts] == [float(np.sign(a) * np.log1p(abs(a)) / np.log1p(1e30)) for a in f]
+    assert [p[2] for p in pts] == [float(np.sign(a) * np.log1p(min(abs(a), 1e3) / 1e-3) / np.log1p(1e6)) for a in f]
 
 
 def test_nonfinite_outside_samples():
