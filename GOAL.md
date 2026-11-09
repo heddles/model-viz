@@ -1,27 +1,72 @@
 # Goal
 
-Render every tensor of a model as a 3D shape, so a person can look at the shape of a model
-and so the shapes can be compared with the model's benchmark results, to test whether the
-shape of a model correlates with what it can do.
+Test whether the shape of a model's weights says what the model is and what it can do.
 
-The shape comes from the **parameters (weights)**, not the architecture config: two models
-with identical architecture and different weights must produce different shapes.
+Three claims, in this order:
+
+1. **Fingerprint.** A model's parameters make a deterministic shape that a person can see in 3D,
+   for every tensor and for the whole model with all its layers together.
+2. **Identity.** The shape is stable when the model is quantized (a Q4 copy lands near its
+   original) and it separates different models, including models with the same architecture and
+   similar statistics. Two models with identical architecture and different weights must produce
+   different shapes.
+3. **Capability.** Compare the shapes with the models' benchmark results to find out whether the
+   shape of a model correlates with what it can do, controlling for model size.
+
+The shape comes from the **parameters (weights)**, not the architecture config.
 
 ## What I mean
 
-The checks below are a floor, not the goal. The goal is a picture a person can learn from.
+The checks below are a floor, not the goal. The goal is a picture a person can learn from, and
+a measurement that can be trusted.
 
-- **Shape** = a 3D surface of the tensor. A 2-D weight matrix becomes a height field: row and
-  column are the ground plane, the weight value is the height, colored by value. A 1-D tensor
-  (bias, norm) is still a visible shape, never a one-pixel line.
-- **It must keep what matters**: outlier weights stay visible, and weight *magnitude* stays
-  visible. The same weights times 10 must not give the same picture. Normalizing so that
-  shapes are invariant to scale is a bug here, not a fix.
-- **Not subsampled to blindness**: a tensor with 16k weights is not summarized by 256 points.
-- **A real viewer**: styled, with a page per model, and an interactive 3D view you can rotate
-  (WebGL; a vendored library is fine). Thumbnails alone do not count.
-- **Real checkpoints**: a model split across shards with a `model.safetensors.index.json` is one
-  model.
+**One tensor**
+- A 2-D weight matrix is a 3D height field: row and column are the ground plane, the weight value
+  is the height, colored by value. A 1-D tensor (bias, norm) is still a visible shape, never a
+  one-pixel line.
+- Outlier weights stay visible, and weight *magnitude* stays visible. The same weights times 10
+  must not give the same picture. Normalizing so that shapes are invariant to scale is a bug.
+- A tensor with 16k weights is not summarized by 256 points.
+
+**The whole model, all layers together**
+- One 3D body per model, the **sculpture**: layers stacked along the depth axis in order, and in
+  each layer the roles (q, k, v, o, gate, up, down, norms) as its parts. It is not a box with
+  dots in it.
+- Default mapping, to be refined by looking at it: radius is log RMS (absolute, never normalized
+  per model), color is kurtosis, and the surface texture is the per-channel norm profile, so
+  where a layer keeps its outliers changes how it looks.
+- Every model uses the same geometry rules, so two sculptures can sit side by side and differ
+  only because the weights differ. The mesh is bounded in size so a 70-layer model still loads.
+- The viewer shows the sculpture in 3D, rotatable, next to the per-tensor views.
+
+**Fingerprint, not just statistics**
+- Per tensor: scale (RMS), tail weight (kurtosis, outlier fraction), spectral decay for 2-D
+  tensors, and a position-aware profile (norm per input channel, resampled to a fixed length).
+- Why the profile: independently trained models can have the same mean, std and histogram. What
+  differs is *where* the outliers and dominant directions are, and that survives quantization.
+  Statistics alone cannot tell two such models apart.
+- Layer and role come from the tensor names, for Hugging Face (`model.layers.N.self_attn.q_proj`)
+  and llama.cpp (`blk.N.attn_q`) naming, so the same model in two formats compares correctly.
+
+**Quantized models are first-class**
+- Read what people ship, dequantize to floats, and never reject a model because it is quantized.
+  The `dtype` reported is the stored type; statistics and shapes use the dequantized values.
+- GGUF: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, and the K-quants Q2_K to Q6_K (a real
+  `Q4_K_M` file mixes F32, Q4_K, Q6_K, Q8_0 and BF16, as Nemotron-3.5-Bolt does), then the IQ types.
+- safetensors: BF16, F16, F8_E4M3, F8_E5M2, then NVFP4 (packed U8 weights with FP8 block scales
+  and a global scale, as in GLM-5.3 FP4 checkpoints).
+- A model larger than RAM works: one tensor at a time, chunked or sampled reads, no full
+  dequantization of a huge embedding just to draw it. Results are cached on disk, keyed by the
+  file's signature, so fingerprinting a big model is paid once.
+
+**An analysis that can be trusted**
+- Shape descriptors correlate with benchmarks, but model size drives both, so every correlation
+  also reports the partial correlation controlling for log10(parameter count), a p-value, and a
+  q-value corrected for the number of comparisons.
+- Also ask the question the other way: do models with similar shapes have similar abilities?
+  (Mantel test between the shape-distance matrix and the benchmark-difference matrix.)
+- Report no relationship when there is none. Flag results from fewer than 10 models as
+  unreliable, in the API and on the page.
 
 If something here is not yet covered by a check below, it is still in scope. Do not write it
 off as "out of scope" because `goal_check.py` does not test it.
@@ -48,6 +93,18 @@ below. Each outcome has an id; the check prints one `PASS` or `FAIL` line per ou
 | G12 | A styled viewer with a page per model showing its tensors and renders |
 | G13 | The viewer is interactive 3D (canvas, WebGL, pointer rotation) |
 | G14 | A sharded checkpoint is served as one model |
+| G15 | GGUF F32, F16, BF16, Q8_0 and Q4_0 tensors are dequantized correctly |
+| G16 | safetensors F8_E4M3 and F8_E5M2 tensors are decoded correctly |
+| G17 | A per-tensor fingerprint with layer and role, the same for HF and GGUF names |
+| G18 | Distances between models: a quantized copy is near its original, an unrelated model is far, scaling the weights moves it |
+| G19 | A whole-model sculpture mesh with every layer, in order |
+| G20 | The sculpture is stable under quantization, differs between models, and shows magnitude |
+| G21 | The viewer shows the sculpture in 3D |
+| G22 | Correlations report p, q and the partial correlation controlling for model size |
+| G23 | Shape distance is tested against benchmark distance (Mantel) |
+
+Build in this order: G15-G16, then G17-G18, then G19-G21, then G22-G23. Each step consumes the
+one before it: the sculpture is made from the fingerprint, and the analysis from both.
 
 ## Contract
 
@@ -59,29 +116,79 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
   `"safetensors"` or `"gguf"`. A file that does not parse may be omitted or listed with an
   `"error"` field.
 - `GET /api/models/<id>/tensors` -> JSON list, in file order, of `{"name", "dtype",
-  "shape", "mean", "std", "l2_norm", "zero_fraction"}`. Unknown or corrupt model: HTTP 4xx.
+  "shape", "mean", "std", "l2_norm", "zero_fraction"}`. `dtype` is the stored type (`"F32"`,
+  `"BF16"`, `"Q4_K"`, `"F8_E4M3"`, ...); the statistics are of the dequantized values.
+  Unknown or corrupt model: HTTP 4xx.
 - `GET /api/models/<id>/shape` -> `{"tensors": [{"name", "points": [[x, y, z], ...]}]}`:
   one entry per tensor, at least one point, finite coordinates. The points are a
   deterministic function of the tensor's values.
 - `GET /api/models/<id>/render.png?tensor=<name>` -> `image/png` of that tensor's shape.
 - `GET /view` -> HTML page for browsing and viewing the models, linking to `GET /view/<id>`,
-  a page per model with its tensors, their statistics and their renders (G12), and the
-  interactive 3D view (G13).
+  a page per model with its tensors, their statistics and their renders (G12), the
+  interactive 3D view of a tensor (G13) and of the whole-model sculpture (G21).
 - A **sharded checkpoint** is `<name>.safetensors.index.json` (the Hugging Face
   `{"weight_map": {tensor: shard file}}`) next to its `*-NNNNN-of-MMMMM.safetensors` shards.
   It is one model with id `<name>`; its tensors are in shard order, then file order within a
   shard. The shard files are not listed as models.
+- `GET /api/models/<id>/fingerprint` -> `{"version": int, "vector": [number, ...],
+  "tensors": [{"name", "layer", "role", "descriptors", "profile"}, ...]}`, tensors in file order.
+  - `layer` is the integer layer index from the name, or `null` (embeddings, output, final norm).
+  - `role` is one of `embed`, `norm`, `attn_q`, `attn_k`, `attn_v`, `attn_o`, `ffn_gate`,
+    `ffn_up`, `ffn_down`, `output`, `other`. HF and llama.cpp names for the same part give the
+    same `layer` and `role`.
+  - `descriptors` has finite numbers `rms`, `kurtosis` (excess), `outlier_fraction` (the
+    fraction of weights with `|w| > 6 * rms`), and `spectral_decay` (2-D tensors: the fraction
+    of squared spectral energy in the top 10% of singular values; `null` for 1-D).
+  - `profile` is 32 finite numbers: the norm of each input channel (column), resampled to 32
+    bins in order, so it records *where* the large channels are.
+  - `vector` is a fixed-length summary of all of the above, the same length for every model of
+    the same structure. It is deterministic and keeps absolute scale.
+- `GET /api/analysis/distances` -> `{"models": [id, ...], "matrix": [[number, ...], ...],
+  "metric": string}`: a symmetric matrix of finite distances over the fingerprints of all listed
+  models, zero on the diagonal.
+- `GET /api/models/<id>/sculpture` -> `{"layers": int, "vertices": [[x, y, z], ...],
+  "faces": [[i, j, k], ...], "colors": [[r, g, b], ...], "layer_of_vertex": [int, ...]}`.
+  - `layers` is the number of distinct layer indices. `colors` are 0..1, one per vertex.
+    `layer_of_vertex` is the layer of each vertex, or `-1` for parts that belong to none.
+  - Layers rise along `+z` in layer order, each layer has at least 64 vertices, and a mesh has
+    at most 200000 vertices and 400000 faces. Deterministic. Two models with the same structure
+    give meshes with the same vertex count.
 - `GET /api/analysis/correlation` -> JSON list of `{"descriptor", "benchmark", "pearson",
-  "spearman", "n"}`, one per (descriptor, benchmark) pair with at least 3 models having a
-  score. The descriptor `"std"` (the mean of the model's per-tensor `std`) must be present.
+  "spearman", "n", "p_value", "q_value", "partial_pearson"}`, one per (descriptor, benchmark)
+  pair with at least 3 models having a score.
+  - The descriptors `"std"` (the mean of the model's per-tensor `std`) and `"kurtosis"` (the
+    mean of the per-tensor excess kurtosis) must be present, besides any others.
+  - `p_value` is two-sided for the Pearson correlation. `q_value` is the Benjamini-Hochberg
+    correction over all rows returned. `partial_pearson` is the Pearson correlation of the
+    residuals after regressing both the descriptor and the score on log10 of the model's total
+    parameter count; `null` when `n < 5`.
+- `GET /api/analysis/mantel` -> JSON list of `{"benchmark", "r", "p_value", "n", "permutations"}`,
+  one per benchmark with at least 4 scored models: the Pearson correlation between the pairwise
+  fingerprint distances and the pairwise absolute score differences, with a permutation
+  p-value from at least 999 permutations.
 
 ## Seeing the result
 
 `goal_check.py` cannot judge whether a picture is good. `python3 goal/goal_check.py --gallery DIR`
 saves the renders and viewer HTML it fetched, and `python goal/look.py` loads the viewer in a
-headless browser (needs Playwright) and saves screenshots, plus any JavaScript errors. A change to `render` or the viewer is not done
-until someone has **opened** those images, with a screenshot in the pull request. When a
-criterion is a matter of taste, label the issue `needs-human` and stop; do not decide it.
+headless browser (needs Playwright) and saves screenshots, plus any JavaScript errors. A change
+to `render`, the sculpture or the viewer is not done until someone has **opened** those images,
+with a screenshot in the pull request. When a criterion is a matter of taste, such as what the
+sculpture should look like, label the issue `needs-human` and stop; do not decide it.
+
+## Not in `goal_check.py` (maintainer-run, still in scope)
+
+The check uses small synthetic files built with the standard library, so some things it cannot
+test. They are still required:
+
+- **K-quants and IQ types** (Q2_K to Q6_K, IQ*), **Q4_1, Q5_0, Q5_1, and NVFP4.** The check
+  covers Q8_0, Q4_0, BF16, F16 and FP8 only. Cross-check the rest against the `gguf` Python
+  package (or llama.cpp) on slices of real files before trusting them.
+- **Real files.** The maintainer's Nemotron-3.5-Bolt Q4_K_M GGUF must read completely, with
+  finite statistics for all 720 tensors.
+- **Memory.** Fingerprinting a model larger than RAM keeps memory flat, one tensor at a time.
+- **Enough models.** The claim "shape predicts ability" needs 20 or more real models from
+  several families with benchmark scores. The check proves the method, not the finding.
 
 ## Rules for the factory
 
@@ -90,5 +197,6 @@ criterion is a matter of taste, label the issue `needs-human` and stop; do not d
   time. Keep the rest of the contract in mind so later steps do not have to undo earlier ones.
 - Passing the checks is not the finish line; "What I mean" is. If the code passes a check but
   misses "What I mean", file that as an issue. Never close it as out of scope or harmless.
+- Do not make a check pass by special-casing the synthetic files. The check varies the data.
 - At `GOAL: N/N`, check the result against "What I mean" with the gallery. If it falls short,
   file the gap. If it does not, stop and report. Do not hunt for unrelated bugs or polish.
