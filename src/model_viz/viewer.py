@@ -7,6 +7,27 @@ import math
 from urllib.parse import quote
 
 
+_CSS = (
+    "body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#222;background:#fafafa}"
+    "a{color:#0645ad}ul{padding-left:1.5rem}li{margin:.25rem 0}.unreadable{color:#a00}"
+    "section.tensor{border:1px solid #ccc;border-radius:6px;background:#fff;padding:1rem;margin:1rem 0}"
+    "section.tensor h2{font:600 1.1rem monospace;margin:0 0 .5rem;word-break:break-all}"
+    "table{border-collapse:collapse;font-size:.9rem}"
+    "th,td{border:1px solid #ddd;padding:.2rem .5rem;text-align:right}"
+    "td:first-child,th:first-child{text-align:left}"
+    "section.tensor img{display:block;margin-top:.75rem;width:384px;max-width:100%;height:auto;"
+    "image-rendering:crisp-edges;image-rendering:pixelated}"
+)
+
+
+def _head(title: str) -> str:
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
+        f"<title>{html.escape(title)}</title>\n<style>{_CSS}</style>\n</head>\n<body>\n"
+    )
+
+
 def _item(e: dict) -> str:
     i = e["id"]
     if e.get("error") is not None:
@@ -24,10 +45,8 @@ def render_index(entries: list[dict]) -> str:
     else:
         body = "<p>No models found.</p>"
     return (
-        "<!DOCTYPE html>\n"
-        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
-        "<title>model-viz</title>\n</head>\n<body>\n"
-        "<h1>model-viz</h1>\n"
+        _head("model-viz")
+        + "<h1>model-viz</h1>\n"
         "<p>This page lists the models served by this instance, as reported by "
         "/api/models. Follow a link to see the tensors of a model.</p>\n"
         f"{body}\n</body>\n</html>\n"
@@ -35,12 +54,7 @@ def render_index(entries: list[dict]) -> str:
 
 
 def _page(title: str, body: str) -> str:
-    return (
-        "<!DOCTYPE html>\n"
-        '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
-        f"<title>{html.escape(title)}</title>\n</head>\n<body>\n"
-        f"{body}\n</body>\n</html>\n"
-    )
+    return _head(title) + f"{body}\n</body>\n</html>\n"
 
 
 def render_error_page(title: str, detail: str) -> str:
@@ -72,7 +86,7 @@ def render_model(model_id: str, rows: list[dict]) -> str:
         head = "".join(f"<th>{c}</th>" for c in ("name", "dtype", "shape") + cols)
         cells = [e(name), e(str(r.get("dtype", ""))), e(shape_s)] + [_fmt(r.get(c)) for c in cols]
         parts.append(
-            f"<section>\n<table>\n<tr>{head}</tr>\n<tr>{''.join(f'<td>{c}</td>' for c in cells)}</tr>\n</table>\n"
+            f"<section class=\"tensor\">\n<h2>{e(name)}</h2>\n<table>\n<tr>{head}</tr>\n<tr>{''.join(f'<td>{c}</td>' for c in cells)}</tr>\n</table>\n"
             f'<img src="{src}" alt="{e(name)}" loading="lazy">\n</section>'
         )
     return _page(f"{model_id} - model-viz", "\n".join(parts))
