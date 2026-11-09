@@ -238,6 +238,21 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, (b"image/png", render_png(tensor_points(*found)))
 
 
+STATIC_DIR = Path(__file__).parent / "static"
+STATIC_FILES = {"viewer.js": b"application/javascript; charset=utf-8"}
+
+
+def h_static(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    name = m.group(1)
+    ctype = STATIC_FILES.get(name)
+    if ctype is None:
+        raise ApiError(404, "not found")
+    try:
+        return 200, (ctype, (STATIC_DIR / name).read_bytes())
+    except OSError as exc:
+        raise ApiError(404, "not found") from exc
+
+
 # (method, path regex, handler). Later outcomes append rows.
 ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models$"), h_models),
@@ -248,6 +263,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
+    ("GET", re.compile(r"^/static/(viewer\.js)$"), h_static),
 ]
 
 
