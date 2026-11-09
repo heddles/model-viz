@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import struct
 import threading
 import time
@@ -63,7 +64,7 @@ def test_large_tensor_endpoints(big):
     t.start()
     base = f"http://127.0.0.1:{srv.server_address[1]}/api/models/big"
     try:
-        for suffix in ("/tensors", "/shape", "/render.png?tensor=w"):
+        for suffix in ("/tensors", "/shape", "/fingerprint", "/render.png?tensor=w"):
             t0 = time.monotonic()
             with urllib.request.urlopen(base + suffix) as r:
                 body = r.read()
@@ -73,6 +74,10 @@ def test_large_tensor_endpoints(big):
                 assert json.loads(body)[0]["shape"] == [4096, 4096]
             elif suffix == "/shape":
                 assert len(json.loads(body)["tensors"][0]["points"]) <= MAX_POINTS
+            elif suffix == "/fingerprint":
+                fp = json.loads(body)
+                prof = fp["tensors"][0]["profile"]
+                assert len(prof) == 32 and all(math.isfinite(x) for x in prof)
             else:
                 assert body.startswith(b"\x89PNG")
     finally:
