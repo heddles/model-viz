@@ -5,7 +5,8 @@
   if (!canvas || !status) return;
   var gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
   if (!gl) { status.textContent = "WebGL is not available in this browser."; return; }
-  var id = canvas.getAttribute("data-model");
+  var url = canvas.getAttribute("data-sculpture-url");
+  if (!url) { status.textContent = "Could not load sculpture: missing data-sculpture-url."; return; }
   var VS = "attribute vec3 p;attribute vec3 c;uniform mat4 m;varying vec3 v;" +
     "void main(){v=c;gl_Position=m*vec4(p,1.0);}";
   var FS = "precision mediump float;varying vec3 v;void main(){gl_FragColor=vec4(v,1.0);}";
@@ -109,7 +110,7 @@
     zoom = Math.min(10, Math.max(0.1, zoom * (e.deltaY < 0 ? 1.1 : 1 / 1.1))); draw();
   }, { passive: false });
 
-  fetch("/api/models/" + id + "/sculpture").then(function (r) {
+  fetch(url).then(function (r) {
     if (!r.ok) {
       return r.text().then(function (t) {
         var msg = t;
