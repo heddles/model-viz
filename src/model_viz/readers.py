@@ -6,13 +6,15 @@ import json
 import math
 import os
 import struct
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from model_viz import gguf_quant
+from model_viz.gguf_quant import STATS_CHUNK, GgufValues
 from model_viz.sharded import is_index, read_weight_map, shard_plan
 
 MAX_HEADER_BYTES = 100 * 1024 * 1024
@@ -60,17 +62,6 @@ class TensorStats:
         }
 
 
-def _decode(raw: bytes, dtype: str) -> np.ndarray:
-    _, np_dtype = _DTYPES[dtype]
-    if np_dtype is None:  # BF16 is the top 16 bits of a float32
-        bits = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16
-        return bits.view(np.float32)
-    return np.frombuffer(raw, dtype=np_dtype)
-
-
-STATS_CHUNK = 1 << 18  # elements per chunk (2 MiB of float64 per temporary)
-
-
 def _storage(raw: bytes, dtype: str) -> np.ndarray:
     """1-D view of the stored elements without conversion (BF16 stays uint16)."""
     _, np_dtype = _DTYPES[dtype]
@@ -85,15 +76,28 @@ def _to_f64(chunk: np.ndarray, dtype: str) -> np.ndarray:
 
 
 def _stats_array(name: str, dtype: str, shape: tuple[int, ...], storage: np.ndarray) -> dict[str, Any]:
-    """Statistics of a storage array. Tensors above STATS_CHUNK elements are
-    computed chunk-wise in two passes, so results may differ from a one-shot
-    computation in the last digits; smaller ones use the one-shot formulas."""
+    """Statistics of a storage array (see _stats_chunks for the numerics)."""
     n = int(storage.size)
+
+    def chunks() -> Iterator[np.ndarray]:
+        for i in range(0, n, STATS_CHUNK):
+            yield _to_f64(storage[i : i + STATS_CHUNK], dtype)
+
+    return _stats_chunks(name, dtype, shape, n, chunks)
+
+
+def _stats_chunks(
+    name: str, dtype: str, shape: tuple[int, ...], n: int, chunks: Callable[[], Iterator[np.ndarray]]
+) -> dict[str, Any]:
+    """Statistics from a factory of float64 chunks (each <= STATS_CHUNK elements, n in
+    total). Tensors above STATS_CHUNK elements are computed chunk-wise in two passes
+    (the factory is called twice), so results may differ from a one-shot computation
+    in the last digits; smaller ones use the one-shot formulas."""
     bad = 0
     if n == 0:
         mean = std = norm = zero = 0.0
     elif n <= STATS_CHUNK:
-        values = _to_f64(storage, dtype)
+        values = next(chunks())
         fin = np.isfinite(values)
         k = int(fin.sum())
         bad = n - k
@@ -108,8 +112,7 @@ def _stats_array(name: str, dtype: str, shape: tuple[int, ...], storage: np.ndar
     else:
         total = sumsq = 0.0
         zeros = k = 0
-        for i in range(0, n, STATS_CHUNK):
-            c = _to_f64(storage[i : i + STATS_CHUNK], dtype)
+        for c in chunks():
             cf = c[np.isfinite(c)]
             k += int(cf.size)
             total += float(cf.sum())
@@ -122,17 +125,12 @@ def _stats_array(name: str, dtype: str, shape: tuple[int, ...], storage: np.ndar
         else:
             m = total / k
             m2 = 0.0
-            for i in range(0, n, STATS_CHUNK):
-                c = _to_f64(storage[i : i + STATS_CHUNK], dtype)
+            for c in chunks():
                 cf = c[np.isfinite(c)]
                 m2 += float(np.square(cf - m).sum())
             mean, std = m, math.sqrt(m2 / k)
             norm = math.sqrt(sumsq)
     return TensorStats(name, dtype, shape, mean, std, norm, zero, bad).to_dict()
-
-
-def _stats(name: str, dtype: str, shape: tuple[int, ...], raw: bytes) -> dict[str, Any]:
-    return _stats_array(name, dtype, shape, _storage(raw, dtype))
 
 
 def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], int, int]]:
@@ -260,7 +258,7 @@ GGUF_MAX_COUNT = 1 << 20  # tensors / metadata KVs / array items
 GGUF_MAX_STR = 1 << 20
 GGUF_MAX_DIMS = 4
 _GGUF_MAX_ELEMS = 1 << 40
-_GGUF_DTYPES = {0: "F32", 1: "F16"}
+_GGUF_DTYPES = gguf_quant.GGML_TYPES
 # scalar KV value type -> struct format / width
 _GGUF_SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
@@ -360,7 +358,7 @@ def _parse_gguf(f, size: int):
         dt = b.u32()
         offset = b.u64()
         if dt not in _GGUF_DTYPES:
-            raise ValueError(f"unsupported GGUF dtype {dt} (only F32/F16)")
+            raise ValueError(f"unsupported GGUF dtype {dt}")
         infos.append((name, _GGUF_DTYPES[dt], dims, offset))
     data_base = -(-b.f.tell() // align) * align
     if data_base > size:
@@ -372,7 +370,11 @@ def _parse_gguf(f, size: int):
             elems *= d
             if elems > _GGUF_MAX_ELEMS:
                 raise ValueError(f"tensor {name!r}: element count too large")
-        nbytes = elems * _DTYPES[dtype][0]
+        if dtype in gguf_quant.BLOCK_BYTES and dims[0] % gguf_quant.BLOCK:
+            raise ValueError(f"tensor {name!r}: {dtype} row length not a multiple of 32")
+        nbytes = gguf_quant.nbytes(dtype, elems)
+        if offset % gguf_quant.ITEMSIZE.get(dtype, 1):
+            raise ValueError(f"tensor {name!r}: offset {offset} misaligned for {dtype}")
         if offset % align:
             raise ValueError(f"tensor {name!r}: offset {offset} not aligned to {align}")
         if data_base + offset + nbytes > size:
@@ -387,29 +389,41 @@ def _parse_gguf(f, size: int):
     return entries, data_base
 
 
-def _raw_gguf(path: str | os.PathLike[str]) -> Iterator[tuple[str, str, tuple[int, ...], bytes]]:
-    """Yield (name, dtype, shape, raw) in file order, one tensor at a time."""
+def _mapped_gguf(
+    path: str | os.PathLike[str], only: str | None = None
+) -> Iterator[tuple[str, str, tuple[int, ...], GgufValues]]:
+    """Yield (name, dtype, shape, values) in file order, one tensor at a time;
+    values is lazy over a read-only memmap. With ``only``, other tensors are never mapped."""
     with Path(path).open("rb") as f:
         size = os.fstat(f.fileno()).st_size
         entries, base = _parse_gguf(f, size)
-        for name, dtype, shape, off, nbytes in entries:
-            f.seek(base + off)
-            raw = f.read(nbytes)
-            if len(raw) != nbytes:
-                raise ValueError(f"tensor {name!r}: truncated data")
-            yield name, dtype, shape, raw
-            del raw
+    for name, dtype, shape, off, nb in entries:
+        if only is not None and name != only:
+            continue
+        if nb == 0:
+            mm = np.empty(0, dtype=np.uint8)
+        else:
+            try:
+                mm = np.memmap(path, dtype=np.uint8, mode="r", offset=base + off, shape=(nb,))
+            except (ValueError, OSError) as exc:
+                raise ValueError(f"tensor {name!r}: truncated data") from exc
+        yield name, dtype, shape, GgufValues(dtype, mm, math.prod(shape))
+        del mm
 
 
 def read_gguf(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
     """Yield per-tensor statistics in file order, one tensor at a time.
 
-    Same dict as read_safetensors. Shapes are reversed from GGUF's
-    innermost-first order into row-major order. Only F32 and F16 tensors are
-    supported; any other dtype, and any malformed file, raises ValueError.
+    Same dict as read_safetensors, with ``dtype`` the stored name (F32, F16, BF16,
+    Q8_0, Q4_0) and statistics of the dequantized values, computed chunk-wise.
+    Shapes are reversed from GGUF's innermost-first order into row-major order.
+    Any other ggml type (K-quants included) and any malformed file raises ValueError.
     """
-    for name, dtype, shape, raw in _raw_gguf(path):
-        yield _stats(name, dtype, shape, raw)
+    for name, dtype, shape, values in _mapped_gguf(path):
+        yield _stats_chunks(
+            name, dtype, shape, values.size,
+            lambda v=values: (c.astype(np.float64) for c in v.iter_chunks()),
+        )
 
 
 class Bf16Values:
@@ -444,7 +458,8 @@ def count_nonfinite(values: Any) -> int:
     """NaN + ±inf count over the whole tensor, scanned in STATS_CHUNK chunks."""
     if isinstance(values, Bf16Values):
         return values.count_nonfinite()
-    bad = 0
+    if isinstance(values, GgufValues):
+        return values.count_nonfinite()
     bad = 0
     if not isinstance(values, np.ndarray) and not hasattr(values, "__array__"):
         return 0  # opaque gather-only object: cannot be scanned without extra gathers
@@ -461,11 +476,11 @@ def _lazy_values(dtype: str, storage: np.ndarray):
 def read_values(path: str | os.PathLike[str]) -> Iterator[tuple[str, tuple[int, ...], Any]]:
     """Yield (name, shape, values) in file order, one tensor at a time.
 
-    Safetensors values are lazy (memmap or Bf16Values); both support .size and .take.
+    Values are lazy (memmap, Bf16Values or GgufValues); all support .size and .take.
     """
     if Path(path).suffix == ".gguf":
-        for name, dtype, shape, raw in _raw_gguf(path):
-            yield name, shape, _decode(raw, dtype)
+        for name, _, shape, values in _mapped_gguf(path):
+            yield name, shape, values
     else:
         for name, dtype, shape, st in _mapped_any(path):
             yield name, shape, _lazy_values(dtype, st)
@@ -474,9 +489,8 @@ def read_values(path: str | os.PathLike[str]) -> Iterator[tuple[str, tuple[int, 
 def read_tensor(path: str | os.PathLike[str], name: str) -> tuple[tuple[int, ...], Any] | None:
     """Return (shape, values) of one named tensor, or None if absent."""
     if Path(path).suffix == ".gguf":
-        for n, dtype, shape, raw in _raw_gguf(path):
-            if n == name:
-                return shape, _decode(raw, dtype)
+        for _, _, shape, values in _mapped_gguf(path, only=name):
+            return shape, values
         return None
     if is_index(path):
         shard = read_weight_map(Path(path)).get(name)
