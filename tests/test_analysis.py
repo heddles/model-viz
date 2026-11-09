@@ -396,3 +396,76 @@ def test_unreliable_and_stats_fields(tmp_path):
             assert 0 <= r["p_value"] <= 1
             assert r["p_value"] <= r["q_value"] <= 1
         json.dumps(r, allow_nan=False)
+
+
+# ---- Mantel (G23) ----
+from model_viz.analysis import mantel_rows, mantel_test  # noqa: E402
+
+
+def _mk_models(tmp_path, n, scores):
+    rng = np.random.default_rng(1)
+    bench = {}
+    for i in range(n):
+        write_st(tmp_path / f"m{i:02d}.safetensors", [
+            ("model.embed_tokens.weight", rng.normal(0, 0.1 * (i + 1), (8, 8))),
+            ("model.layers.0.self_attn.q_proj.weight", rng.normal(0, 0.1 * (i + 1), (8, 8))),
+        ])
+        if scores[i] is not None:
+            bench[f"m{i:02d}"] = {"b": scores[i]}
+    return bench
+
+
+def _paths(tmp_path):
+    return sorted(tmp_path.glob("*.safetensors"))
+
+
+def test_mantel_test_unit():
+    pts = np.random.default_rng(0).normal(size=(8, 3))
+    d = np.linalg.norm(pts[:, None] - pts[None], axis=2)
+    r, p = mantel_test(d, d, permutations=999)
+    assert r == pytest.approx(1.0)
+    assert p == pytest.approx(1 / 1000)
+    q = np.random.default_rng(5).normal(size=(8, 3))
+    d2 = np.linalg.norm(q[:, None] - q[None], axis=2)
+    r2, p2 = mantel_test(d, d2, permutations=999)
+    assert -1 <= r2 <= 1 and p2 > 0.05
+    assert mantel_test(d, np.ones((8, 8))) == (None, None)
+    assert mantel_test(d[:2, :2], d[:2, :2]) == (None, None)
+    assert mantel_test(d, d2, permutations=999) == (r2, p2)
+
+
+def test_mantel_rows_correlated(tmp_path):
+    bench = _mk_models(tmp_path, 10, [float(i) for i in range(10)])
+    rows = mantel_rows(_paths(tmp_path), {"x": {}, **bench})
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["r"] > 0.6 and row["p_value"] < 0.05
+    assert row["n"] == row["n_models"] == 10 and row["permutations"] >= 999
+    assert row["unreliable"] is False
+    assert mantel_rows(_paths(tmp_path), bench) == rows
+
+
+def test_mantel_rows_uncorrelated(tmp_path):
+    order = [5, 2, 8, 0, 9, 3, 7, 1, 6, 4]
+    bench = _mk_models(tmp_path, 10, [float(o) for o in order])
+    rows = mantel_rows(_paths(tmp_path), bench)
+    assert rows[0]["p_value"] > 0.05
+
+
+def test_mantel_few_and_constant_and_only_scored(tmp_path):
+    bench = _mk_models(tmp_path, 5, [1.0, 2.0, None, None, None])
+    row = mantel_rows(_paths(tmp_path), bench)[0]
+    assert row["n_models"] == 2 and row["r"] is None and row["p_value"] is None and row["reason"]
+    bench = _mk_models(tmp_path, 5, [1.0, 1.0, 1.0, 2.0, None])
+    assert mantel_rows(_paths(tmp_path), bench)[0]["n_models"] == 4
+    bench = _mk_models(tmp_path, 5, [3.0] * 5)
+    row = mantel_rows(_paths(tmp_path), bench)[0]
+    assert row["r"] is None and row["p_value"] is None and row["reason"]
+
+
+def test_mantel_unreadable_model(tmp_path):
+    bench = _mk_models(tmp_path, 4, [1.0, 2.0, 4.0, 8.0])
+    (tmp_path / "bad.safetensors").write_bytes(b"garbage")
+    bench["bad"] = {"b": 3.0}
+    row = mantel_rows(_paths(tmp_path), bench)[0]
+    assert row["n_models"] == 4

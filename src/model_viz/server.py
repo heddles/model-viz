@@ -20,7 +20,7 @@ from model_viz.render import render_png
 from model_viz.fingerprint import model_fingerprint
 from model_viz.sculpture import build_sculpture
 from model_viz.shape import model_shape, tensor_entry, tensor_points
-from model_viz.analysis import correlations, ids_for_paths, read_benchmarks
+from model_viz.analysis import correlations, ids_for_paths, mantel_rows, read_benchmarks
 from model_viz.readers import (
     gguf_tensor_count,
     read_gguf,
@@ -283,6 +283,14 @@ def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, correlations(list_models(d), res.data)
 
 
+def h_mantel(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    d = handler.server.models_dir
+    res = read_benchmarks(d)
+    if res.reason:
+        handler.resp_headers["X-Benchmarks-Warning"] = res.reason
+    return 200, mantel_rows(list_models(d), res.data, res.reason)
+
+
 def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
     mid = unquote(m.group(1))
     name = parse_qs(urlsplit(handler.path).query).get("tensor", [""])[0]
@@ -343,6 +351,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/sculpture$"), h_sculpture),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
+    ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
     ("GET", re.compile(r"^/static/(viewer\.js|sculpture\.js)$"), h_static),
 ]
 

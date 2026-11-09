@@ -11,6 +11,7 @@ from typing import NamedTuple
 
 import numpy as np
 
+from model_viz.fingerprint import model_fingerprint
 from model_viz.readers import read_gguf, read_kurtosis, read_safetensors
 from model_viz.sharded import model_stem
 
@@ -289,4 +290,91 @@ def correlations(models: Iterable[Path], benchmarks: dict[str, dict[str, float]]
             })
     for row, q in zip(rows, bh_qvalues([row["p_value"] for row in rows])):
         row["q_value"] = q
+    return rows
+
+
+MANTEL_PERMUTATIONS = 9999
+MANTEL_SEED = 0
+MANTEL_METRIC = {
+    "shape": "euclidean distance between model_fingerprint(path)['vector']",
+    "benchmark": "absolute difference of the benchmark score",
+}
+
+
+def mantel_test(dx: np.ndarray, dy: np.ndarray, permutations: int = MANTEL_PERMUTATIONS,
+                seed: int = MANTEL_SEED) -> tuple[float | None, float | None]:
+    """One-sided Mantel test; (r, p) or (None, None) if n<3 or a matrix is constant."""
+    dx = np.asarray(dx, float)
+    dy = np.asarray(dy, float)
+    n = dx.shape[0]
+    if n < 3 or dx.shape != (n, n) or dy.shape != (n, n):
+        return None, None
+    iu = np.triu_indices(n, 1)
+    r = pearson(dx[iu].tolist(), dy[iu].tolist())
+    if r is None or not math.isfinite(r):
+        return None, None
+    r = max(-1.0, min(1.0, r))
+    yv = dy[iu] - dy[iu].mean()
+    yn = float(np.sqrt((yv * yv).sum()))
+    rng = np.random.default_rng(seed)
+    count = 0
+    for _ in range(permutations):
+        perm = rng.permutation(n)
+        xv = dx[perm][:, perm][iu]
+        xv = xv - xv.mean()
+        xn = float(np.sqrt((xv * xv).sum()))
+        if xn == 0 or yn == 0:
+            continue
+        if float((xv * yv).sum()) / (xn * yn) >= r - 1e-12:
+            count += 1
+    return float(r), (1 + count) / (1 + permutations)
+
+
+def _mantel_empty(reason: str) -> dict:
+    return {"benchmark": None, "r": None, "p_value": None, "permutations": 0, "n": 0,
+            "n_models": 0, "unreliable": True, "metric": MANTEL_METRIC, "reason": reason}
+
+
+def mantel_rows(models: Iterable[Path], benchmarks: dict[str, dict[str, float]],
+                reason: str | None = None) -> list[dict]:
+    if reason:
+        return [_mantel_empty(reason)]
+    ids = ids_for_paths(sorted(models, key=lambda q: q.name))
+    vecs: dict[str, np.ndarray] = {}
+    for stem, p in ids.items():
+        if stem not in benchmarks or not benchmarks[stem]:
+            continue
+        try:
+            v = np.asarray(model_fingerprint(p)["vector"], float)
+        except (ValueError, OSError, TypeError, KeyError, OverflowError):
+            continue
+        if v.ndim != 1 or not np.all(np.isfinite(v)):
+            continue
+        if vecs and v.shape != next(iter(vecs.values())).shape:
+            continue
+        vecs[stem] = v
+    names = sorted({b for s in vecs for b in benchmarks[s]})
+    if not names:
+        return [_mantel_empty("no benchmark scores for readable models")]
+    rows = []
+    for b in names:
+        stems = sorted(s for s in vecs if b in benchmarks[s])
+        k = len(stems)
+        row = {"benchmark": b, "r": None, "p_value": None, "permutations": 0, "n": k,
+               "n_models": k, "unreliable": True, "metric": MANTEL_METRIC, "reason": None}
+        if k < 3:
+            row["reason"] = "fewer than 3 models with a score for this benchmark"
+        else:
+            V = np.stack([vecs[s] for s in stems])
+            y = np.array([benchmarks[s][b] for s in stems], float)
+            dx = np.linalg.norm(V[:, None] - V[None], axis=2)
+            dy = np.abs(y[:, None] - y[None])
+            r, p = mantel_test(dx, dy)
+            row["permutations"] = MANTEL_PERMUTATIONS
+            row["unreliable"] = k < 10
+            if r is None:
+                row["reason"] = "constant distances"
+            else:
+                row["r"], row["p_value"] = r, p
+        rows.append(row)
     return rows

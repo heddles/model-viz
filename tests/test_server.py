@@ -834,3 +834,44 @@ def test_malformed_files_fast_422(tmp_path):
             assert time.monotonic() - t0 < 1
     finally:
         srv.shutdown()
+
+
+def test_mantel_endpoint(tmp_path):
+    rng = np.random.default_rng(2)
+    bench = {}
+    for i in range(5):
+        write_st(tmp_path / f"m{i}.safetensors", [
+            ("model.embed_tokens.weight", rng.normal(0, 0.1 * (i + 1), (8, 8)))])
+        bench[f"m{i}"] = {"zb": float(i * i), "ab": float(i)}
+    (tmp_path / "benchmarks.json").write_text(json.dumps(bench))
+    srv = make_server(tmp_path, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/api/analysis/mantel"
+    try:
+        def get():
+            with urllib.request.urlopen(url) as r:
+                return r.status, r.read(), r.headers
+        st, body, _ = get()
+        assert st == 200 and get()[1] == body
+        rows = json.loads(body)
+        assert [r["benchmark"] for r in rows] == ["ab", "zb"]
+        for r in rows:
+            assert -1 <= r["r"] <= 1 and 0 <= r["p_value"] <= 1
+            assert r["permutations"] >= 999 and r["n"] == r["n_models"] == 5
+            assert r["unreliable"] is True and r["metric"]
+        # missing, then invalid
+        (tmp_path / "benchmarks.json").unlink()
+        st, body, _ = get()
+        row = json.loads(body)
+        assert st == 200 and len(row) == 1
+        assert row[0]["benchmark"] is None and row[0]["n_models"] == 0 and row[0]["reason"]
+        assert row[0]["r"] is None and row[0]["p_value"] is None
+        (tmp_path / "benchmarks.json").write_text("[")
+        st, body, h = get()
+        assert st == 200 and h["X-Benchmarks-Warning"]
+        assert json.loads(body)[0]["benchmark"] is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
