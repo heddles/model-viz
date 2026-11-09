@@ -23,7 +23,30 @@ _DTYPES: dict[str, tuple[int, str | None]] = {
     "F16": (2, "<f2"),
     "BF16": (2, None),
     "I8": (1, "i1"),
+    "F8_E4M3": (1, "u1"),
+    "F8_E5M2": (1, "u1"),
 }
+
+
+def _fp8_table(exp_bits: int, man_bits: int, bias: int, ieee_special: bool) -> np.ndarray:
+    """float64 value of each of the 256 FP8 codes."""
+    out = np.empty(256, dtype=np.float64)
+    for c in range(256):
+        e = (c >> man_bits) & ((1 << exp_bits) - 1)
+        m = c & ((1 << man_bits) - 1)
+        if e == 0:
+            v = m * 2.0 ** (1 - bias - man_bits)
+        elif ieee_special and e == (1 << exp_bits) - 1:
+            v = math.inf if m == 0 else math.nan
+        elif not ieee_special and e == (1 << exp_bits) - 1 and m == (1 << man_bits) - 1:
+            v = math.nan
+        else:
+            v = (1 + m / (1 << man_bits)) * 2.0 ** (e - bias)
+        out[c] = -v if c >> 7 else v
+    return out
+
+
+_FP8_TABLES = {"F8_E4M3": _fp8_table(4, 3, 7, False), "F8_E5M2": _fp8_table(5, 2, 15, True)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +104,8 @@ def _to_f64(chunk: np.ndarray, dtype: str) -> np.ndarray:
     """float64 values of one chunk of storage."""
     if dtype == "BF16":
         return (chunk.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    if dtype in _FP8_TABLES:
+        return _FP8_TABLES[dtype][chunk]
     return chunk.astype(np.float64)
 
 
@@ -413,12 +438,13 @@ def read_gguf(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
 
 
 class Bf16Values:
-    """Lazily decoded BF16 storage: gathers decode only the requested elements."""
+    """Lazily decoded BF16 or FP8 storage: gathers decode only the requested elements."""
 
     dtype = np.dtype(np.float32)
 
-    def __init__(self, storage: np.ndarray):
+    def __init__(self, storage: np.ndarray, dtype: str = "BF16"):
         self._st = storage
+        self._dt = dtype
         self.size = int(storage.size)
         self.shape = (self.size,)
 
@@ -426,17 +452,22 @@ class Bf16Values:
         return self.size
 
     def take(self, idx) -> np.ndarray:
+        if self._dt in _FP8_TABLES:
+            return _FP8_TABLES[self._dt][np.asarray(self._st.take(idx))].astype(np.float32)
         bits = np.asarray(self._st.take(idx)).astype(np.uint32) << 16
         return bits.view(np.float32)
 
     def count_nonfinite(self) -> int:
         bad = 0
         for i in range(0, self.size, STATS_CHUNK):
-            bad += int((~np.isfinite(_to_f64(np.asarray(self._st[i : i + STATS_CHUNK]), "BF16"))).sum())
+            bad += int((~np.isfinite(_to_f64(np.asarray(self._st[i : i + STATS_CHUNK]), self._dt))).sum())
         return bad
 
     def __array__(self, dtype=None, copy=None):
-        out = (np.asarray(self._st).astype(np.uint32) << 16).view(np.float32)
+        if self._dt in _FP8_TABLES:
+            out = _FP8_TABLES[self._dt][np.asarray(self._st)].astype(np.float32)
+        else:
+            out = (np.asarray(self._st).astype(np.uint32) << 16).view(np.float32)
         return out if dtype is None else out.astype(dtype)
 
 
@@ -455,7 +486,7 @@ def count_nonfinite(values: Any) -> int:
 
 
 def _lazy_values(dtype: str, storage: np.ndarray):
-    return Bf16Values(storage) if dtype == "BF16" else storage
+    return Bf16Values(storage, dtype) if dtype == "BF16" or dtype in _FP8_TABLES else storage
 
 
 def read_values(path: str | os.PathLike[str]) -> Iterator[tuple[str, tuple[int, ...], Any]]:
