@@ -8,7 +8,16 @@ import urllib.request
 import numpy as np
 import pytest
 
-from model_viz.analysis import correlations, descriptors, load_benchmarks, pearson, spearman
+from model_viz.analysis import (
+    bh_qvalues,
+    correlations,
+    descriptors,
+    load_benchmarks,
+    partial_pearson,
+    pearson,
+    spearman,
+    t_pvalue,
+)
 from model_viz.server import make_server
 from tests.test_server import write_st
 
@@ -223,10 +232,13 @@ def test_row_order_and_keys(tmp_path):
     scores = {p.stem: {"z": i, "a": 10 - i * i} for i, p in enumerate(paths)}
     rows = correlations(paths, scores)
     assert [(r["descriptor"], r["benchmark"]) for r in rows] == [
-        (d, b) for d in ("std", "l2_norm", "zero_fraction") for b in ("a", "z")
+        (d, b) for d in ("std", "l2_norm", "zero_fraction", "kurtosis") for b in ("a", "z")
     ]
     for r in rows:
-        assert set(r) == {"descriptor", "benchmark", "pearson", "spearman", "n"}
+        assert set(r) == {
+            "descriptor", "benchmark", "pearson", "spearman", "n",
+            "p_value", "q_value", "partial_pearson", "unreliable",
+        }
 
 
 def test_fewer_than_three_omitted(tmp_path):
@@ -299,3 +311,88 @@ def test_correlations_same_stem_pair_uses_ids(tmp_path):
     assert all(r["n"] == 3 for r in correlations(models, sep))
     both = dict(sep, **{"b.gguf": {"x": 4.0}})
     assert all(r["n"] in (3, 4) for r in correlations(models, both))
+
+
+def test_t_pvalue_known():
+    assert t_pvalue(0.5, 3) == pytest.approx(2 / 3, abs=1e-9)
+    # df=3: p = 1 - (2/pi) * (atan(u) + u/(1+u^2)), u = t/sqrt(3)
+    t = 0.8 * math.sqrt(3 / (1 - 0.64))
+    u = t / math.sqrt(3)
+    want = 1 - 2 / math.pi * (math.atan(u) + u / (1 + u * u))
+    assert t_pvalue(0.8, 5) == pytest.approx(want, rel=1e-9)
+    assert t_pvalue(-0.8, 5) == pytest.approx(want, rel=1e-9)
+    assert t_pvalue(0.0, 6) == pytest.approx(1.0)
+    assert t_pvalue(1.0, 6) == 0.0
+    assert t_pvalue(0.5, 2) is None
+    assert t_pvalue(None, 9) is None
+
+
+def test_bh_qvalues():
+    assert bh_qvalues([0.01, 0.04, 0.03, 0.005]) == pytest.approx([0.02, 0.04, 0.04, 0.02])
+    q = bh_qvalues([0.01, None, 0.04, 0.03, 0.005])
+    assert q[1] is None
+    assert q[0] == pytest.approx(0.02)
+    assert bh_qvalues([0.9, 0.95]) == [0.95, 0.95]
+    assert bh_qvalues([]) == []
+
+
+def test_partial_pearson_confound():
+    z = [1, 2, 3, 4, 5, 6, 7, 8]
+    nx = [0.3, -0.2, 0.1, -0.4, 0.4, -0.1, 0.2, -0.3]
+    ny = [0.3, 0.3, -0.3, -0.3, 0.3, 0.3, -0.3, -0.3]
+    x = [a + b for a, b in zip(z, nx)]
+    y = [a + b for a, b in zip(z, ny)]
+    assert pearson(x, y) > 0.95
+    assert abs(partial_pearson(x, y, z)) < 0.5
+    y2 = [a + b for a, b in zip(z, nx)]
+    assert partial_pearson(x, y2, z) > 0.99
+    assert partial_pearson(x[:4], y[:4], z[:4]) is None
+    assert partial_pearson(x, y, [1] * 8) is None
+
+
+def test_kurtosis_descriptor(tmp_path):
+    p = tmp_path / "k.safetensors"
+    write_st(p, [("a", np.array([-1, -1, 1, 1], dtype=float))])
+    assert descriptors(p)["kurtosis"] == pytest.approx(1.0)
+    p = tmp_path / "k2.safetensors"
+    v = np.array([0, 0, 0, 2, 5, 1], dtype=float)
+    write_st(p, [("a", v), ("c", np.array([1, 1], dtype=float))])  # c: <4 values, skipped
+    d = v - v.mean()
+    assert descriptors(p)["kurtosis"] == pytest.approx(np.mean(d**4) / np.mean(d**2) ** 2)
+    p = tmp_path / "k3.safetensors"
+    write_st(p, [("a", np.array([2, 2, 2, 2], dtype=float))])
+    assert "kurtosis" not in descriptors(p)
+
+
+def test_kurtosis_chunked(tmp_path, monkeypatch):
+    from model_viz import readers
+
+    rng = np.random.default_rng(0)
+    p = tmp_path / "c.safetensors"
+    write_st(p, [("a", rng.normal(size=1000))])
+    one = list(readers.read_kurtosis(p))
+    monkeypatch.setattr(readers, "STATS_CHUNK", 7)
+    many = list(readers.read_kurtosis(p))
+    assert many[0][0] == (1000,)
+    assert many[0][1] == pytest.approx(one[0][1], rel=1e-9)
+
+
+def _set(tmp_path, n):
+    paths = [_mk(tmp_path, f"m{i}", [0, i, 2 * i + (i % 3), 5], [1, i, i * i]) for i in range(1, n + 1)]
+    scores = {p.stem: {"z": (i * 7) % 5 + i, "a": 10 - i * i} for i, p in enumerate(paths)}
+    return correlations(paths, scores)
+
+
+def test_unreliable_and_stats_fields(tmp_path):
+    small = _set(tmp_path / "s" if (tmp_path / "s").mkdir() is None else tmp_path, 4)
+    assert small and all(r["unreliable"] is True for r in small)
+    assert all(r["partial_pearson"] is None for r in small)
+    big_dir = tmp_path / "b"
+    big_dir.mkdir()
+    big = _set(big_dir, 10)
+    assert all(r["unreliable"] is False and r["n"] == 10 for r in big)
+    for r in big:
+        if r["p_value"] is not None:
+            assert 0 <= r["p_value"] <= 1
+            assert r["p_value"] <= r["q_value"] <= 1
+        json.dumps(r, allow_nan=False)

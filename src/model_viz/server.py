@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from model_viz.sharded import is_index, model_stem, path_signature, referenced_names
 from model_viz.render import render_png
-from model_viz.fingerprint import fingerprint as model_fingerprint
+from model_viz.fingerprint import model_fingerprint
 from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, ids_for_paths, read_benchmarks
 from model_viz.readers import (
@@ -218,16 +218,10 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 def h_fingerprint(handler: "Handler", m: re.Match) -> tuple[int, object]:
     path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
-    cache = handler.server.fp_cache
     try:
-        key = (str(path.resolve()), path_signature(path))  # signature taken before reading
-        fp = cache.get(key)
-        if fp is None:
-            fp = model_fingerprint(path)
-            cache.put(key, fp)
+        return 200, model_fingerprint(path)
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
-    return 200, fp
 
 
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -407,7 +401,6 @@ def make_server(models_dir: Path, port: int = 0) -> ThreadingHTTPServer:
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.models_dir = Path(models_dir)
     srv.stats_cache = StatsCache()
-    srv.fp_cache = StatsCache()
     srv.render_cache = RenderCache()
     return srv
 

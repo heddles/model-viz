@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from model_viz.readers import read_gguf, read_safetensors
+from model_viz.readers import read_gguf, read_kurtosis, read_safetensors
 from model_viz.sharded import model_stem
 
 logger = logging.getLogger(__name__)
@@ -75,31 +75,49 @@ def load_benchmarks(models_dir: Path) -> dict[str, dict[str, float]]:
     return read_benchmarks(models_dir).data
 
 
-DESCRIPTORS: tuple[str, ...] = ("std", "l2_norm", "zero_fraction")
+DESCRIPTORS: tuple[str, ...] = ("std", "l2_norm", "zero_fraction", "kurtosis")
 
 
-def descriptors(path: Path) -> dict[str, float]:
-    """Mean of each DESCRIPTORS stat over tensors, one streaming pass.
-
-    {} if unreadable or empty; a key is omitted if its mean is non-finite."""
-    totals = dict.fromkeys(DESCRIPTORS, 0.0)
+def _model_summary(path: Path) -> tuple[dict[str, float], int]:
+    """(descriptors, total parameter count); ({}, 0) if unreadable or empty."""
+    stat_keys = [k for k in DESCRIPTORS if k != "kurtosis"]
+    totals = dict.fromkeys(stat_keys, 0.0)
     count = 0
+    params = 0
+    kurt = 0.0
+    kcount = 0
     try:
         for row in (read_gguf if path.suffix == ".gguf" else read_safetensors)(path):
-            vals = [float(row[k]) for k in DESCRIPTORS]
-            for k, v in zip(DESCRIPTORS, vals):
+            vals = [float(row[k]) for k in stat_keys]
+            for k, v in zip(stat_keys, vals):
                 totals[k] += v
             count += 1
+        for shape, kv in read_kurtosis(path):
+            params += math.prod(shape)
+            if math.isfinite(kv):
+                kurt += kv
+                kcount += 1
     except (ValueError, OSError, TypeError, KeyError, OverflowError):
-        return {}
+        return {}, 0
     if count == 0:
-        return {}
+        return {}, 0
     out = {}
     for k, t in totals.items():
         m = t / count
         if math.isfinite(m):
             out[k] = m
-    return out
+    if kcount:
+        m = kurt / kcount
+        if math.isfinite(m):
+            out["kurtosis"] = m
+    return {k: out[k] for k in DESCRIPTORS if k in out}, params
+
+
+def descriptors(path: Path) -> dict[str, float]:
+    """Mean of each DESCRIPTORS stat over tensors, streamed.
+
+    {} if unreadable or empty; a key is omitted if its mean is non-finite."""
+    return _model_summary(path)[0]
 
 
 def std_descriptor(path: Path) -> float | None:
@@ -144,6 +162,89 @@ def spearman(x: Sequence[float], y: Sequence[float]) -> float | None:
     return pearson(_rank(x), _rank(y))
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 500):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-15:
+            break
+    return h
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lbt = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return math.exp(lbt) * _betacf(a, b, x) / a
+    return 1.0 - math.exp(lbt) * _betacf(b, a, 1.0 - x) / b
+
+
+def t_pvalue(r: float | None, n: int) -> float | None:
+    """Two-sided p-value of a Pearson r from n pairs (t-test, n-2 df); None if n<3."""
+    if r is None or n < 3 or not math.isfinite(r):
+        return None
+    if abs(r) >= 1.0:
+        return 0.0
+    df = n - 2
+    t2 = r * r * df / (1.0 - r * r)
+    return float(min(1.0, max(0.0, _betainc(df / 2.0, 0.5, df / (df + t2)))))
+
+
+def bh_qvalues(p: Sequence[float | None]) -> list[float | None]:
+    """Benjamini-Hochberg adjusted p-values; None entries stay None and are not counted."""
+    idx = sorted((i for i, v in enumerate(p) if v is not None), key=lambda i: p[i])  # type: ignore[arg-type,return-value]
+    m = len(idx)
+    out: list[float | None] = [None] * len(p)
+    run = 1.0
+    for rank in range(m, 0, -1):
+        i = idx[rank - 1]
+        run = min(run, float(p[i]) * m / rank)  # type: ignore[arg-type]
+        out[i] = run
+    return out
+
+
+def partial_pearson(x: Sequence[float], y: Sequence[float], z: Sequence[float]) -> float | None:
+    """Pearson of x and y after regressing each on z; None if n<5 or degenerate."""
+    n = len(x)
+    if n < 5 or len(y) != n or len(z) != n:
+        return None
+    a, b, c = (np.asarray(v, dtype=float) for v in (x, y, z))
+    if np.all(c == c[0]):
+        return None
+    design = np.column_stack([np.ones(n), c])
+    res = []
+    for v in (a, b):
+        coef = np.linalg.lstsq(design, v, rcond=None)[0]
+        r = v - design @ coef
+        scale = max(float(np.abs(v).max()), 1e-300)
+        if float(r.std()) <= 1e-12 * scale:
+            return None
+        res.append(r)
+    return pearson(res[0], res[1])
+
+
 def ids_for_paths(files: Iterable[Path]) -> dict[str, Path]:
     """id -> file: stem if unique among files and not equal to any file name, else full name."""
     files = list(files)
@@ -158,10 +259,12 @@ def correlations(models: Iterable[Path], benchmarks: dict[str, dict[str, float]]
     ids = ids_for_paths(sorted(models, key=lambda q: q.name))
     paths = {i: p for i, p in ids.items() if i in benchmarks}
     desc: dict[str, dict[str, float]] = {}
+    params: dict[str, int] = {}
     for stem, p in paths.items():
-        d = descriptors(p)
+        d, npar = _model_summary(p)
         if d:
             desc[stem] = d
+            params[stem] = npar
     rows = []
     for dname in DESCRIPTORS:
         names = sorted({b for s in desc if dname in desc[s] for b in benchmarks[s]})
@@ -171,11 +274,19 @@ def correlations(models: Iterable[Path], benchmarks: dict[str, dict[str, float]]
                 continue
             xs = [desc[s][dname] for s in stems]
             ys = [benchmarks[s][b] for s in stems]
+            zs = [math.log10(params[s]) if params[s] > 0 else math.nan for s in stems]
+            r = pearson(xs, ys)
             rows.append({
                 "descriptor": dname,
                 "benchmark": b,
-                "pearson": pearson(xs, ys),
+                "pearson": r,
                 "spearman": spearman(xs, ys),
                 "n": len(stems),
+                "p_value": t_pvalue(r, len(stems)),
+                "q_value": None,
+                "partial_pearson": None if not all(map(math.isfinite, zs)) else partial_pearson(xs, ys, zs),
+                "unreliable": len(stems) < 10,
             })
+    for row, q in zip(rows, bh_qvalues([row["p_value"] for row in rows])):
+        row["q_value"] = q
     return rows

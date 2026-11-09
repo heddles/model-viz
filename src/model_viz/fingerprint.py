@@ -1,186 +1,204 @@
-"""Per-tensor fingerprint (layer, role, descriptors, profile) and a fixed-length vector."""
+"""Per-tensor descriptors and a fixed-length model fingerprint vector (numpy only)."""
 
 from __future__ import annotations
 
 import math
-import os
 import re
 from typing import Any
 
 import numpy as np
 
+from model_viz.gguf_quant import STATS_CHUNK
 from model_viz.readers import read_values
 
-VERSION = 1
+FINGERPRINT_VERSION = 1
+ROLES = ("embed", "norm", "attn_q", "attn_k", "attn_v", "attn_o",
+         "ffn_gate", "ffn_up", "ffn_down", "output", "other")
 PROFILE_BINS = 32
-ROLE_ORDER = ["embed", "norm", "attn_q", "attn_k", "attn_v", "attn_o", "ffn_gate", "ffn_up",
-              "ffn_down", "output", "other"]
-MAX_ELEMS = 1 << 22  # gather cap per tensor
-MAX_SVD = 256  # the SVD runs on at most 256x256 sampled values
-CHUNK = 1 << 18
-BIG = 1e30
+CHUNK = STATS_CHUNK
+SVD_CAP = 256
+EPS = 1e-8
 
-_LAYER = re.compile(r"(?:^|\.)(?:layers|blk|h|block)\.(\d+)\.")
-_ROLES = [
-    (("q_proj", "attn_q."), "attn_q"), (("k_proj", "attn_k."), "attn_k"), (("v_proj", "attn_v."), "attn_v"),
-    (("o_proj", "attn_output", "attn_o."), "attn_o"), (("gate_proj", "ffn_gate"), "ffn_gate"),
-    (("up_proj", "ffn_up"), "ffn_up"), (("down_proj", "ffn_down"), "ffn_down"),
-]
+_LAYER_RES = (re.compile(r"(?:^|\.)layers\.(\d{1,6})\."), re.compile(r"^blk\.(\d{1,6})\."))
 
 
-def classify(name: str) -> tuple[int | None, str | None]:
-    """(layer, role) from a HF or GGUF tensor name; null role (and layer) if unrecognised.
+def _has(name: str, *tokens: str) -> bool:
+    return any(re.search(rf"(?:^|[._]){re.escape(t)}(?:[._]|$)", name) for t in tokens)
 
-    "output" (lm_head/output.weight) is a deliberate extra role per GOAL.md.
-    """
-    m = _LAYER.search(name)
-    layer = int(m.group(1)) if m else None
-    rest = name[m.end():] if m else name
-    for keys, role in _ROLES:
-        if any(k in rest for k in keys):
-            return layer, role
-    if "norm" in rest:
+
+def classify(name: str) -> tuple[int | None, str]:
+    layer = None
+    rest = name
+    for rx in _LAYER_RES:
+        m = rx.search(name)
+        if m:
+            layer = int(m.group(1))
+            rest = name[m.end():]
+            break
+    base = re.sub(r"\.(weight|bias)$", "", rest)
+    if _has(base, "ffn_gate_inp"):
+        return layer, "other"
+    if "norm" in base:
         return layer, "norm"
-    if layer is None:
-        if rest.endswith(("embed_tokens.weight", "token_embd.weight")):
-            return None, "embed"
-        if rest in ("lm_head.weight", "output.weight"):
-            return None, "output"
-    return None, None
+    if _has(base, "embed_tokens", "token_embd"):
+        return None, "embed"
+    for role, toks in (("attn_q", ("q_proj", "attn_q")), ("attn_k", ("k_proj", "attn_k")),
+                       ("attn_v", ("v_proj", "attn_v")), ("attn_o", ("o_proj", "attn_output")),
+                       ("ffn_gate", ("gate_proj", "ffn_gate")), ("ffn_up", ("up_proj", "ffn_up")),
+                       ("ffn_down", ("down_proj", "ffn_down"))):
+        if _has(base, *toks):
+            return layer, role
+    if _has(base, "lm_head") or base == "output":
+        return None, "output"
+    return layer, "other"
 
 
-def _f(x: float) -> float:
+def _safe(x: float, default: float = 0.0) -> float:
     x = float(x)
-    return 0.0 if not math.isfinite(x) else max(-BIG, min(BIG, x))
+    return float(np.clip(x, -1e30, 1e30)) if math.isfinite(x) else default
 
 
-def _sample(shape: tuple[int, ...], values: Any) -> tuple[np.ndarray, int]:
-    """Sampled values as a float32 (rows, cols) matrix (non-finite kept) and the true row count."""
-    n = int(values.size) if hasattr(values, "size") else 0
-    if not hasattr(values, "take"):
-        values = np.asarray(values)
-    if isinstance(values, np.ndarray):
-        values = values.reshape(-1)  # a view for contiguous arrays; fancy indexing copies only idx
-        gather = values.__getitem__
+def _read(values: Any, lo: int, hi: int) -> np.ndarray:
+    x = np.asarray(values.take(np.arange(lo, hi)), dtype=np.float64)
+    return np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _resample(cn: np.ndarray) -> list[float]:
+    k = len(cn)
+    if k == 0:
+        return [0.0] * PROFILE_BINS
+    if k < PROFILE_BINS:
+        return [float(cn[(b * k) // PROFILE_BINS]) for b in range(PROFILE_BINS)]
+    bins = (np.arange(k) * PROFILE_BINS) // k
+    sums = np.bincount(bins, weights=cn, minlength=PROFILE_BINS)
+    cnt = np.bincount(bins, minlength=PROFILE_BINS)
+    return [float(v) for v in sums / np.maximum(cnt, 1)]
+
+
+def _chunks(values: Any, n: int, rows: int, cols: int, column: bool):
+    if column:
+        step = max(1, CHUNK // cols)
+        for r in range(0, rows, step):
+            hi = min(rows, r + step)
+            yield r * cols, _read(values, r * cols, hi * cols).reshape(hi - r, cols)
     else:
-        gather = values.take
-    if n == 0:
-        return np.zeros((0, 0), np.float32), 0
-    rows = shape[0] if len(shape) > 1 and shape[0] > 0 else 1
+        for lo in range(0, n, CHUNK):
+            yield lo, _read(values, lo, min(n, lo + CHUNK))
+
+
+def _spectral(shape: tuple[int, ...], n: int, values: Any) -> float | None:
+    if len(shape) < 2:
+        return None
+    rows = shape[0]
+    if n == 0 or rows == 0:
+        return 0.0
     cols = n // rows
-    if rows * cols != n:
-        rows, cols = 1, n
-    if len(shape) <= 1 and n > MAX_ELEMS:
-        ri = np.zeros(1, np.int64)
-        ci = np.linspace(0, n - 1, MAX_ELEMS).round().astype(np.int64)
-    elif n > MAX_ELEMS:
-        ri = np.unique(np.linspace(0, rows - 1, max(1, MAX_ELEMS // cols)).round().astype(np.int64))
-        ci = np.arange(cols, dtype=np.int64)
+
+    def pick(N: int) -> np.ndarray:
+        return np.unique(np.linspace(0, N - 1, min(N, SVD_CAP)).round().astype(np.int64))
+
+    ri, ci = pick(rows), pick(cols)
+    idx = (ri[:, None] * cols + ci[None, :]).ravel()
+    sub = np.nan_to_num(np.asarray(values.take(idx), dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    sub = sub.reshape(len(ri), len(ci))
+    with np.errstate(all="ignore"):
+        e = np.linalg.svd(sub, compute_uv=False) ** 2
+        tot = e.sum()
+        if tot == 0 or not math.isfinite(tot):
+            return 0.0
+        k = max(1, math.ceil(0.1 * len(e)))
+        return _safe(e[:k].sum() / tot)
+
+
+def tensor_descriptors(shape: tuple[int, ...], values: Any) -> tuple[dict[str, float | None], list[float]]:
+    shape = tuple(int(s) for s in shape)
+    n = int(values.size)
+    spectral = _spectral(shape, n, values)
+    if n == 0:
+        return ({"rms": 0.0, "kurtosis": 0.0, "outlier_fraction": 0.0, "spectral_decay": spectral},
+                [0.0] * PROFILE_BINS)
+    rows = shape[0] if len(shape) >= 2 else 1
+    cols = n // rows if rows else n
+    column = len(shape) >= 2 and rows >= 2 and cols <= CHUNK
+    s1 = s2 = 0.0
+    colsq = np.zeros(cols) if column else None
+    binsum = np.zeros(PROFILE_BINS)
+    bincnt = np.zeros(PROFILE_BINS)
+    small = None
+    with np.errstate(all="ignore"):
+        for lo, x in _chunks(values, n, rows, cols, column):
+            s1 += float(x.sum())
+            s2 += float((x * x).sum())
+            if column:
+                colsq += (x * x).sum(0)
+            elif n >= PROFILE_BINS:
+                b = ((lo + np.arange(len(x))) * PROFILE_BINS) // n
+                binsum += np.bincount(b, weights=np.abs(x), minlength=PROFILE_BINS)
+                bincnt += np.bincount(b, minlength=PROFILE_BINS)
+            else:
+                small = np.abs(x)
+        mean = s1 / n
+        rms = math.sqrt(s2 / n)
+        m2 = m4 = 0.0
+        out = 0
+        for _, x in _chunks(values, n, rows, cols, column):
+            d = x - mean
+            m2 += float((d * d).sum())
+            m4 += float((d ** 4).sum())
+            out += int((np.abs(x) > 6 * rms).sum())
+        var = m2 / n
+        kurt = 0.0 if var <= 1e-12 * rms * rms else _safe(m4 / n / (var * var) - 3.0)
+    if column:
+        profile = _resample(np.sqrt(colsq))
+    elif small is None:
+        profile = [float(v) for v in binsum / np.maximum(bincnt, 1)]
     else:
-        ri = np.arange(rows, dtype=np.int64)
-        ci = np.arange(cols, dtype=np.int64)
-    out = np.empty((ri.size, ci.size), np.float32)
-    step = max(1, CHUNK // max(ci.size, 1))
-    for s in range(0, ri.size, step):
-        r = ri[s:s + step]
-        idx = (r[:, None] * cols + ci[None, :]).reshape(-1)
-        v = np.asarray(gather(idx)).astype(np.float64)
-        v = np.where(np.isfinite(v), np.clip(v, -BIG, BIG), np.nan)
-        out[s:s + step] = v.reshape(r.size, ci.size)
-    return out, rows
+        profile = _resample(small)
+    profile = [_safe(v) for v in profile]
+    return ({"rms": _safe(rms), "kurtosis": kurt, "outlier_fraction": out / n,
+             "spectral_decay": spectral}, profile)
 
 
-def _resample(v: np.ndarray, bins: int = PROFILE_BINS) -> list[float]:
-    if v.size == 0:
-        return [0.0] * bins
-    if v.size >= bins:
-        return [_f(c.mean()) for c in np.array_split(v, bins)]
-    if v.size == 1:
-        return [_f(v[0])] * bins
-    return [_f(x) for x in np.interp(np.linspace(0, v.size - 1, bins), np.arange(v.size), v)]
+def tensor_entry(name: str, shape: tuple[int, ...], values: Any) -> dict:
+    layer, role = classify(name)
+    desc, profile = tensor_descriptors(shape, values)
+    return {"name": name, "layer": layer, "role": role, "descriptors": desc, "profile": profile}
 
 
-def tensor_descriptors(shape: tuple[int, ...], values: Any) -> tuple[dict, list[float]]:
-    """(descriptors, profile). Computed on a bounded sample (all values when small).
-    spectral_decay is the share of spectral energy in the top 10% singular values of a
-    sampled matrix of at most 256x256, so it is an approximation for large tensors."""
-    two_d = len(shape) >= 2
-    M, rows = _sample(shape, values)
-    d = {"rms": 0.0, "kurtosis": 0.0, "outlier_fraction": 0.0, "spectral_decay": 0.0 if two_d else None}
-    if M.size == 0:
-        return d, [0.0] * PROFILE_BINS
-    flat = M.reshape(-1)
-    fin = np.isfinite(flat)
-    cnt = int(fin.sum())
-    if cnt:
-        def chunks():
-            for s in range(0, flat.size, CHUNK):
-                c = flat[s:s + CHUNK].astype(np.float64)
-                yield c[np.isfinite(c)]
-        n = float(cnt)
-        mean = sum(c.sum() for c in chunks()) / n
-        ss = sum((c * c).sum() for c in chunks())
-        rms = math.sqrt(ss / n)
-        std = math.sqrt(sum(((c - mean) ** 2).sum() for c in chunks()) / n)
-        d["rms"] = _f(rms)
-        if std >= 1e-30:
-            d["kurtosis"] = _f(sum((((c - mean) / std) ** 4).sum() for c in chunks()) / n - 3.0)
-        if rms > 0:
-            d["outlier_fraction"] = _f(sum((np.abs(c) > 6 * rms).sum() for c in chunks()) / n)
-    if not fin.all():
-        M = np.where(np.isfinite(M), M, 0.0).astype(np.float32)
-    if two_d:
-        sq = np.zeros(M.shape[1], np.float64)
-        step = max(1, CHUNK // M.shape[1])
-        for s in range(0, M.shape[0], step):
-            b = M[s:s + step].astype(np.float64)
-            sq += (b * b).sum(axis=0)
-        norms = np.sqrt(sq * (rows / M.shape[0]))
-        sub = M
-        if sub.shape[0] > MAX_SVD:
-            sub = sub[np.linspace(0, sub.shape[0] - 1, MAX_SVD).round().astype(np.int64)]
-        if sub.shape[1] > MAX_SVD:
-            sub = sub[:, np.linspace(0, sub.shape[1] - 1, MAX_SVD).round().astype(np.int64)]
-        try:
-            e = np.linalg.svd(sub.astype(np.float64), compute_uv=False) ** 2
-            tot = float(e.sum())
-            k = max(1, math.ceil(0.1 * e.size))
-            d["spectral_decay"] = _f(e[:k].sum() / tot) if tot > 0 and math.isfinite(tot) else 0.0
-        except (np.linalg.LinAlgError, ValueError):
-            d["spectral_decay"] = 0.0
-    else:
-        norms = np.abs(M.reshape(-1).astype(np.float64))
-    return d, _resample(norms)
+def _lg(x: float) -> float:
+    return math.log10(max(x, 0.0) + EPS)
 
 
-def build_vector(tensors: list[dict]) -> list[float]:
-    """99 numbers: 11 roles x 9, aggregated across layers, so the length never varies."""
+def model_vector(entries: list[dict]) -> list[float]:
     vec: list[float] = []
-    for role in ROLE_ORDER:
-        ts = [t for t in tensors if (t["role"] or "other") == role]
-        if not ts:
-            vec.extend([0.0] * 9)
+    for role in ROLES:
+        es = [e for e in entries if e["role"] == role]
+        if not es:
+            vec += [0.0] * 12
             continue
-        ds = [t["descriptors"] for t in ts]
-        prof = np.mean([t["profile"] for t in ts], axis=0)
-        vec.extend([
-            1.0,
-            float(np.mean([math.log10(1e-12 + x["rms"]) for x in ds])),
-            float(np.mean([x["kurtosis"] for x in ds])),
-            float(np.mean([x["outlier_fraction"] for x in ds])),
-            float(np.mean([x["spectral_decay"] or 0.0 for x in ds])),
-            math.log10(1e-12 + float(prof.mean())),
-            math.log10(1e-12 + float(prof.max())),
-            float(prof.std()),
-            float(prof.argmax()) / (PROFILE_BINS - 1),
-        ])
-    return [_f(x) for x in np.nan_to_num(np.array(vec, dtype=np.float64))]
+        d = [e["descriptors"] for e in es]
+        vec += [float(np.mean([_lg(x["rms"]) for x in d])),
+                float(np.mean([x["kurtosis"] for x in d])),
+                float(np.mean([x["outlier_fraction"] for x in d])),
+                float(np.mean([x["spectral_decay"] or 0.0 for x in d]))]
+        prof = np.mean([e["profile"] for e in es], axis=0).reshape(8, 4).mean(1)
+        vec += [_lg(float(p)) for p in prof]
+    layered = [e for e in entries if isinstance(e["layer"], int)]
+    terc: list[list[dict]] = [[], [], []]
+    if layered:
+        lo = min(e["layer"] for e in layered)
+        hi = max(e["layer"] for e in layered)
+        for e in layered:
+            t = (e["layer"] - lo) / (hi - lo) if hi > lo else 0.0
+            terc[min(2, int(t * 3))].append(e["descriptors"])
+    for g in terc:
+        if g:
+            vec += [float(np.mean([_lg(x["rms"]) for x in g])), float(np.mean([x["kurtosis"] for x in g]))]
+        else:
+            vec += [0.0, 0.0]
+    return [_safe(v) for v in vec]
 
 
-def fingerprint(path: str | os.PathLike[str]) -> dict[str, Any]:
-    tensors = []
-    for name, shape, values in read_values(path):
-        layer, role = classify(name)
-        d, prof = tensor_descriptors(tuple(shape), values)
-        tensors.append({"name": name, "layer": layer, "role": role, "descriptors": d, "profile": prof})
-    return {"version": VERSION, "vector": build_vector(tensors), "tensors": tensors}
+def model_fingerprint(path) -> dict:
+    entries = [tensor_entry(n, s, v) for n, s, v in read_values(path)]
+    return {"version": FINGERPRINT_VERSION, "vector": model_vector(entries), "tensors": entries}

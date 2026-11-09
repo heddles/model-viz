@@ -451,6 +451,45 @@ def read_gguf(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
         )
 
 
+def _kurtosis_chunks(chunks: Callable[[], Iterator[np.ndarray]]) -> float:
+    """Pearson kurtosis m4/m2**2 (normal = 3) of the finite values; two streamed passes.
+    NaN if fewer than 4 finite values or zero variance."""
+    k = 0
+    total = 0.0
+    for c in chunks():
+        cf = c[np.isfinite(c)]
+        k += int(cf.size)
+        total += float(cf.sum())
+    if k < 4:
+        return math.nan
+    m = total / k
+    m2 = m4 = 0.0
+    for c in chunks():
+        d = c[np.isfinite(c)] - m
+        d2 = np.square(d)
+        m2 += float(d2.sum())
+        m4 += float(np.dot(d2, d2))
+    if m2 == 0 or not math.isfinite(m2) or not math.isfinite(m4):
+        return math.nan
+    return (m4 / k) / (m2 / k) ** 2
+
+
+def read_kurtosis(path: str | os.PathLike[str]) -> Iterator[tuple[tuple[int, ...], float]]:
+    """Yield (shape, kurtosis) per tensor in file order, one tensor at a time."""
+    if Path(path).suffix == ".gguf":
+        for _name, _dtype, shape, values in _mapped_gguf(path):
+            yield shape, _kurtosis_chunks(lambda v=values: (c.astype(np.float64) for c in v.iter_chunks()))
+        return
+    for _name, dtype, shape, st in _mapped_any(path):
+        n = int(st.size)
+
+        def chunks(st=st, n=n, dtype=dtype) -> Iterator[np.ndarray]:
+            for i in range(0, n, STATS_CHUNK):
+                yield _to_f64(st[i : i + STATS_CHUNK], dtype)
+
+        yield shape, _kurtosis_chunks(chunks)
+
+
 class Bf16Values:
     """Lazily decoded BF16 or FP8 storage: gathers decode only the requested elements."""
 
