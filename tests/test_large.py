@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import struct
 import threading
 import time
@@ -63,7 +64,7 @@ def test_large_tensor_endpoints(big):
     t.start()
     base = f"http://127.0.0.1:{srv.server_address[1]}/api/models/big"
     try:
-        for suffix in ("/tensors", "/shape", "/render.png?tensor=w"):
+        for suffix in ("/tensors", "/shape", "/fingerprint", "/render.png?tensor=w"):
             t0 = time.monotonic()
             with urllib.request.urlopen(base + suffix) as r:
                 body = r.read()
@@ -73,6 +74,10 @@ def test_large_tensor_endpoints(big):
                 assert json.loads(body)[0]["shape"] == [4096, 4096]
             elif suffix == "/shape":
                 assert len(json.loads(body)["tensors"][0]["points"]) <= MAX_POINTS
+            elif suffix == "/fingerprint":
+                fp = json.loads(body)
+                prof = fp["tensors"][0]["profile"]
+                assert len(prof) == 32 and all(math.isfinite(x) for x in prof)
             else:
                 assert body.startswith(b"\x89PNG")
     finally:
@@ -93,6 +98,19 @@ def test_memory_bounded(big):
         tracemalloc.stop()
     assert peak < 32 * 1024**2  # tensor is 64 MiB
     assert len(pts) <= MAX_POINTS
+
+
+def test_fingerprint_memory_bounded(big):
+    from model_viz.fingerprint import fingerprint
+
+    tracemalloc.start()
+    try:
+        fp = fingerprint(big / "big.safetensors")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 48 * 1024**2  # tensor is 64 MiB
+    assert len(fp["vector"]) == 99
 
 
 def test_points_deterministic_and_capped(big):
