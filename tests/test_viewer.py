@@ -144,3 +144,18 @@ def test_view_model_cache(tmp_path):
         srv.shutdown()
         srv.server_close()
     assert n == 1
+
+
+def test_styled_cards_large_images():
+    import re
+    from model_viz.viewer import render_index, render_model
+
+    rows = [{"name": "w<1>", "dtype": "f32", "shape": [2, 2], "mean": 0.5, "std": 1.0,
+             "l2_norm": 2.0, "zero_fraction": 0.0, "nonfinite_count": 0}]
+    for page in (render_index([]), render_model("s1", rows)):
+        assert "<style" in page
+        assert "http://" not in page.replace("http://www.w3.org", "") and "<script" not in page
+    page = render_model("s1", rows)
+    assert '<section class="tensor">' in page and "<h2>w&lt;1&gt;</h2>" in page
+    assert "render.png" in page and "image-rendering:pixelated" in page
+    assert int(re.search(r"section\.tensor img\{[^}]*?width:(\d+)px", page).group(1)) >= 256
