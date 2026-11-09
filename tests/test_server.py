@@ -739,3 +739,33 @@ def test_render_cache_threads(rcache):
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert len(out) == 8 and len(set(out)) == 1
+
+
+def test_ext_id_404_when_stem_unique(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    write_st(d / "ok.safetensors", [("z", A)])
+    srv, t, b = _serve(d)
+    try:
+        assert req(b + "/api/models/ok/tensors")[0] == 200
+        for ext in ("ok.safetensors", "ok.gguf"):
+            for ep in ("tensors", "shape?tensor=z", "render.png?tensor=z"):
+                st, body, _ = req(b + f"/api/models/{ext}/{ep}")
+                assert st == 404 and body == {"error": "unknown model"}
+    finally:
+        srv.shutdown()
+
+
+def test_a_pair_both_ids_resolve(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    write_st(d / "a.safetensors", [("w", B)])
+    write_gguf(d / "a.gguf", [("w", [2, 3], 0)])
+    srv, t, b = _serve(d)
+    try:
+        assert sorted(m["id"] for m in req(b + "/api/models")[1]) == ["a.gguf", "a.safetensors"]
+        for i in ("a.gguf", "a.safetensors"):
+            assert req(b + f"/api/models/{i}/shape?tensor=w")[0] == 200
+        assert req(b + "/api/models/a/shape?tensor=w")[0] == 404
+    finally:
+        srv.shutdown()

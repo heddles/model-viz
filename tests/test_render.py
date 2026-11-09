@@ -235,3 +235,14 @@ def test_collision_largest_wins_ties_later():
     a = render_png([[0.5, 0.5, 0.9], [0.5, 0.5, 0.1]])
     assert a == render_png([[0.5, 0.5, 0.9]])
     assert render_png([[0.5, 0.5, 0.3], [0.5, 0.5, -0.3]]) == render_png([[0.5, 0.5, -0.3]])
+
+
+def test_size_param_ignored(base):
+    u = base + "/api/models/s/render.png?tensor=a%20b%2Fc.weight"
+    st0, b0, _ = get(u)
+    assert st0 == 200
+    for extra in ("size=99999999", "size=0", "size=abc", "size=1&size=2"):
+        st, b, h = get(u + "&" + extra)
+        assert st == 200 and h["Content-Type"] == "image/png"
+        assert b.startswith(b"\x89PNG\r\n\x1a\n") and b == b0
+        assert struct.unpack(">II", b[16:24]) == struct.unpack(">II", b0[16:24])
