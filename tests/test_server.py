@@ -769,3 +769,68 @@ def test_a_pair_both_ids_resolve(tmp_path):
         assert req(b + "/api/models/a/shape?tensor=w")[0] == 404
     finally:
         srv.shutdown()
+
+
+def _hdr(n):
+    return b"GGUF" + struct.pack("<IQQ", 3, n, 0)
+
+
+def _bad_files():
+    huge_st = json.dumps({"t": {"dtype": "F32", "shape": [1 << 62, 1 << 62], "data_offsets": [0, 4]}}).encode()
+    return {
+        "e1.safetensors": b"",
+        "t1.safetensors": struct.pack("<Q", 100) + b"{}",
+        "h1.safetensors": struct.pack("<Q", len(huge_st)) + huge_st + b"\0" * 4,
+        "e2.gguf": b"",
+        "t2.gguf": b"GGUF\x03\x00",
+        "h2.gguf": _hdr(1 << 62),
+        "h3.gguf": _hdr(1 << 62)[:-8] + struct.pack("<QQ", 1 << 62, 1 << 62),
+    }
+
+
+def test_model_detail_and_errors(base):
+    lst = {e["id"]: e for e in req(base + "/api/models")[1]}
+    assert req(base + "/api/models/good")[:2] == (200, lst["good"])
+    assert set(lst["good"]) == {"id", "format", "tensor_count"}
+    st, body, _ = req(base + "/api/models/bad")
+    assert st == 422 and body == {"error": lst["bad"]["error"]}
+    for ep in ("shape", "shape?tensor=a", "render.png", "render.png?tensor=a"):
+        st, b2, _ = req(base + f"/api/models/bad/{ep}")
+        assert st == 422 and b2 == body, ep
+
+
+def test_model_detail_unknown_no_file_access(base, monkeypatch):
+    import builtins
+
+    opened = []
+    real = builtins.open
+    monkeypatch.setattr(builtins, "open", lambda f, *a, **k: (opened.append(str(f)), real(f, *a, **k))[1])
+    for i in ("..%2f..%2fetc%2fpasswd", "%2e%2e", "nope"):
+        st, body, _ = req(base + f"/api/models/{i}")
+        assert st == 404 and "unknown model" in body["error"]
+    assert not any("passwd" in o or "x.safetensors" in o for o in opened)
+
+
+def test_malformed_files_fast_422(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    write_st(d / "ok.safetensors", [("z", A)])
+    files = _bad_files()
+    for n, raw in files.items():
+        (d / n).write_bytes(raw)
+    srv, t, b = _serve(d)
+    try:
+        for n in files:
+            mid = n.rsplit(".", 1)[0]
+            for ep in ("", "/shape", "/shape?tensor=t", "/render.png", "/render.png?tensor=t"):
+                t0 = time.monotonic()
+                st, body, _ = req(b + f"/api/models/{mid}{ep}")
+                assert time.monotonic() - t0 < 1, (n, ep)
+                assert st in (422, 404) and "error" in body, (n, ep, st, body)
+                if ep in ("", "/shape", "/render.png"):
+                    assert st == 422, (n, ep, st, body)
+            t0 = time.monotonic()
+            assert req(b + "/api/models")[0] == 200
+            assert time.monotonic() - t0 < 1
+    finally:
+        srv.shutdown()

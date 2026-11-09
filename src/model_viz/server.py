@@ -91,6 +91,12 @@ def _entry(mid: str, p: Path) -> dict:
     return item
 
 
+def _read_error(mid: str, path: Path, exc: Exception) -> "ApiError":
+    """422 whose text equals the /api/models entry error (falls back to str(exc))."""
+    err = _entry(mid, path).get("error")
+    return ApiError(422, str(err) if err else f"cannot read model: {exc}")
+
+
 def model_entries(models_dir: Path) -> list[dict]:
     """One /api/models entry per listed file (id, format, tensor_count or error)."""
     return [_entry(mid, p) for mid, p in assign_ids(models_dir).items()]
@@ -99,6 +105,15 @@ def model_entries(models_dir: Path) -> list[dict]:
 def view_entries(models_dir: Path) -> list[dict]:
     """One entry per listed file for /view, keyed by assign_ids ids so links resolve."""
     return [{"id": e["id"], **({"error": e["error"]} if "error" in e else {})} for e in model_entries(models_dir)]
+
+
+def h_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    mid = unquote(m.group(1))
+    path = resolve_or_404(handler.server.models_dir, mid)
+    e = _entry(mid, path)
+    if "error" in e:
+        raise ApiError(422, e["error"])
+    return 200, e
 
 
 def h_models(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -225,25 +240,26 @@ def h_fingerprint(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    mid = unquote(m.group(1))
     # A present-but-empty ?tensor= is a client error; repeated names are
     # deduplicated, keeping request order, and blank entries among them are dropped.
     raw = parse_qs(urlsplit(handler.path).query, keep_blank_values=True).get("tensor", [])
     if raw and not any(raw):
         raise ApiError(400, "empty tensor parameter")
     names = list(dict.fromkeys(n for n in raw if n))
-    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+    path = resolve_or_404(handler.server.models_dir, mid)
     if not names:
         try:
             result = model_shape(path)
         except (ValueError, OSError) as exc:
-            raise ApiError(422, f"cannot read model: {exc}") from exc
+            raise _read_error(mid, path, exc) from exc
         return 200, result
     out = []
     for name in names:
         try:
             found = read_tensor(path, name)
         except (ValueError, OSError) as exc:
-            raise ApiError(422, f"cannot read model: {exc}") from exc
+            raise _read_error(mid, path, exc) from exc
         if found is None:
             raise ApiError(404, "unknown tensor")
         out.append(tensor_entry(name, *found))
@@ -259,13 +275,14 @@ def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    mid = unquote(m.group(1))
     name = parse_qs(urlsplit(handler.path).query).get("tensor", [""])[0]
-    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+    path = resolve_or_404(handler.server.models_dir, mid)
     if not name:
         try:
             names = tensor_names(path)
         except (ValueError, OSError) as exc:
-            raise ApiError(422, f"cannot read model: {exc}") from exc
+            raise _read_error(mid, path, exc) from exc
         extra: dict = {"tensors": names[:RENDER_LIST_LIMIT]}
         if len(names) > RENDER_LIST_LIMIT:
             extra["truncated"] = True
@@ -274,13 +291,13 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
     try:
         key = (str(path.resolve()), path_signature(path), name)  # signature taken before reading
     except (ValueError, OSError) as exc:
-        raise ApiError(422, f"cannot read model: {exc}") from exc
+        raise _read_error(mid, path, exc) from exc
     png = cache.get(key)
     if png is None:
         try:
             found = read_tensor(path, name)
         except (ValueError, OSError) as exc:
-            raise ApiError(422, f"cannot read model: {exc}") from exc
+            raise _read_error(mid, path, exc) from exc
         if found is None:
             raise ApiError(404, "unknown tensor")
         png = bytes(render_png(tensor_points(*found)))  # no lock held while rendering
@@ -306,6 +323,7 @@ def h_static(handler: "Handler", m: re.Match) -> tuple[int, object]:
 # (method, path regex, handler). Later outcomes append rows.
 ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models$"), h_models),
+    ("GET", re.compile(r"^/api/models/([^/]+)$"), h_model),
     ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
     ("GET", re.compile(r"^/$"), h_root),
     ("GET", re.compile(r"^/view$"), h_view),
