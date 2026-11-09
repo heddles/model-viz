@@ -258,3 +258,13 @@ def test_subdir_name_not_hidden(mk):
     write_index(d, {"q": "sub/s1.safetensors"})
     _, ents = mk().js("/api/models")
     assert {e["id"] for e in ents} == {"m", "s1"}
+
+
+def test_render_missing_shard_422(mk):
+    d = mk.dir
+    write_st(d / "s1.safetensors", [("a", [1.0])])
+    write_index(d, {"a": "s1.safetensors", "b": "gone.safetensors"})
+    s = mk()
+    ids = [e["id"] for e in s.js("/api/models")[1]]
+    assert "m" in ids
+    assert s.js("/api/models/m/render.png?tensor=b")[0] == 422

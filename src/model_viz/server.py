@@ -136,6 +136,38 @@ class StatsCache:
             return len(self._d)
 
 
+RENDER_CACHE_MAX = 32
+
+
+class RenderCache:
+    """Bounded thread-safe LRU of PNG bytes keyed by (resolved path, signature, tensor)."""
+
+    def __init__(self, maxsize: int = RENDER_CACHE_MAX) -> None:
+        self.maxsize = maxsize
+        self._lock = threading.Lock()
+        self._d: OrderedDict = OrderedDict()
+
+    def get(self, key):
+        with self._lock:
+            png = self._d.get(key)
+            if png is not None:
+                self._d.move_to_end(key)
+            return png
+
+    def put(self, key, png: bytes) -> None:
+        with self._lock:
+            for k in [k for k in self._d if k[0] == key[0] and k[2] == key[2] and k != key]:
+                del self._d[k]
+            self._d[key] = png
+            self._d.move_to_end(key)
+            while len(self._d) > self.maxsize:
+                self._d.popitem(last=False)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._d)
+
+
 def _load_rows(server, path: Path) -> list[dict]:
     reader = read_gguf if path.suffix == ".gguf" else read_safetensors
     cache = server.stats_cache
@@ -229,13 +261,22 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
         if len(names) > RENDER_LIST_LIMIT:
             extra["truncated"] = True
         raise ApiError(400, "missing tensor parameter", extra)
+    cache = handler.server.render_cache
     try:
-        found = read_tensor(path, name)
+        key = (str(path.resolve()), path_signature(path), name)  # signature taken before reading
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
-    if found is None:
-        raise ApiError(404, "unknown tensor")
-    return 200, (b"image/png", render_png(tensor_points(*found)))
+    png = cache.get(key)
+    if png is None:
+        try:
+            found = read_tensor(path, name)
+        except (ValueError, OSError) as exc:
+            raise ApiError(422, f"cannot read model: {exc}") from exc
+        if found is None:
+            raise ApiError(404, "unknown tensor")
+        png = bytes(render_png(tensor_points(*found)))  # no lock held while rendering
+        cache.put(key, png)
+    return 200, (b"image/png", png)
 
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -350,6 +391,7 @@ def make_server(models_dir: Path, port: int = 0) -> ThreadingHTTPServer:
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     srv.models_dir = Path(models_dir)
     srv.stats_cache = StatsCache()
+    srv.render_cache = RenderCache()
     return srv
 
 
