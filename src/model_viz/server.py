@@ -315,7 +315,8 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 STATIC_DIR = Path(__file__).parent / "static"
-STATIC_FILES = {"viewer.js": b"application/javascript; charset=utf-8"}
+_JS = b"application/javascript; charset=utf-8"
+STATIC_FILES = {"viewer.js": _JS, "sculpture.js": _JS}
 
 
 def h_static(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -342,7 +343,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/sculpture$"), h_sculpture),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
-    ("GET", re.compile(r"^/static/(viewer\.js)$"), h_static),
+    ("GET", re.compile(r"^/static/(viewer\.js|sculpture\.js)$"), h_static),
 ]
 
 
