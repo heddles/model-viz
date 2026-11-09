@@ -215,14 +215,65 @@ def test_finite_unchanged():
 
 
 def test_nonfinite_outside_samples():
-    n = 1000
+    from model_viz.shape import _grid_indices
+    n = 40000
     v = np.arange(n, dtype="<f4")
-    sampled = set(np.linspace(0, n - 1, MAX_POINTS).astype(int))
+    ri, ci = _grid_indices(1, n)
+    sampled = set((ri[:, None] * n + ci[None, :]).ravel().tolist())
     free = [i for i in range(n) if i not in sampled][:10]
     v[free] = np.nan
     pts, bad = sample_tensor((n,), v)
     assert bad == 10 and len(pts) == MAX_POINTS
     assert all(np.isfinite(c) for p in pts for c in p)
+
+
+def test_grid_structure():
+    pts = tensor_points((128, 128), np.arange(16384, dtype="<f4").reshape(128, 128))
+    assert len(pts) == 16384
+    for k in range(3):
+        col = [p[k] for p in pts]
+        assert max(col) > min(col)
+    assert len({p[0] for p in pts}) > 1
+
+
+def test_1d_strip():
+    pts = tensor_points((256,), np.arange(256, dtype="<f4"))
+    assert len(pts) >= 64 and len({tuple(p) for p in pts}) >= 32
+
+
+def test_single_outlier_visible():
+    from model_viz.shape import _grid_indices
+    base = np.fromfunction(lambda i, j: (i + j) / 600.0, (128, 128), dtype="<f4").astype("<f4")
+    spiked = base.copy()
+    spiked[77, 53] += 2.0
+    assert tensor_points((128, 128), base) != tensor_points((128, 128), spiked)
+    big = np.zeros((300, 300), dtype="<f4")
+    ri, ci = _grid_indices(300, 300)
+    un = next(i for i in range(300) if i not in set(ri.tolist()))
+    o = big.copy()
+    o[un, 5] = 2.0
+    assert tensor_points((300, 300), big) == tensor_points((300, 300), o)
+    o = big.copy()
+    o[ri[5], ci[7]] = 2.0
+    assert tensor_points((300, 300), big) != tensor_points((300, 300), o)
+
+
+def test_magnitude_not_normalized():
+    v = np.arange(1, 101, dtype="<f4").reshape(10, 10)
+    a, b = tensor_points((10, 10), v), tensor_points((10, 10), v * 10)
+    assert a != b and max(abs(p[2]) for p in b) > max(abs(p[2]) for p in a)
+
+
+def test_deterministic():
+    v = np.random.default_rng(0).standard_normal((300, 200)).astype("<f4")
+    assert tensor_points((300, 200), v) == tensor_points((300, 200), v)
+
+
+def test_tall_and_wide_budget():
+    for sh in ((50000, 4), (4, 50000)):
+        pts = tensor_points(sh, np.arange(200000, dtype="<f4").reshape(sh))
+        assert len(pts) == MAX_POINTS
+        assert all(0 <= p[0] <= 1 and 0 <= p[1] <= 1 for p in pts)
 
 
 def test_bf16_chunked(monkeypatch):

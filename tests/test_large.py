@@ -113,7 +113,9 @@ def test_points_gather_only_sampled():
 
     s = Spy()
     assert len(tensor_points((1000, 1000), s)) <= MAX_POINTS
-    assert s.calls == [MAX_POINTS]
+    from model_viz.shape import _grid_indices
+    ri, ci = _grid_indices(1000, 1000)
+    assert s.calls == [len(ri) * len(ci)]
 
 
 @pytest.mark.parametrize("dtype", ["F32", "F16", "BF16"])
@@ -157,14 +159,14 @@ GOLD_STATS = [
     {"name": "c", "dtype": "BF16", "shape": [300], "mean": -0.04693351745605469, "std": 1.015520687222412, "l2_norm": 17.60810910834106, "zero_fraction": 0.0, "nonfinite_count": 0},
 ]
 GOLD_HASHES = {
-    "a": ("e8043bbabce317055acb29d9bab7a1791ca0cef5c5a105cdffb4ed2257779b19", "b9f72410c5894c5d8e35f98aed455c6037d01ea7afdbbebf47fbe8d342cdefef"),
-    "b": ("c1d11f209df4c3a029bfa0e3e9a404db405762bece483dec201d0a778c2c0dea", "f046a90ecc8d9539511887075223e5d54b5706e81172b723592d17bbd175c704"),
-    "c": ("15a4414831ab573c2829ec5683b938f034d4b051f199dd01210f38162f09df51", "18c51591ff91d3acb5e0d3955fb9d5a464f0664242be6d0efcc71289a1ef14eb"),
+    "a": ("a25e04e7a494519f5fea9d4e7caf6ca1f4acde7cf096b5ac48fb97a66df86aa2", "98870c0c8797218045091a46941b7b62731b095dd44d1a2ac1ac7b03592386f8"),
+    "b": ("c438cbef61cf324032e21e3116467f22bd0617780f82ee881d21e876d25e1ee0", "df4eb93557721b39d11010cac6b19dbbf33443c8024fa119c4d3c2fa438c16ac"),
+    "c": ("cce189ef5e16ad5a8560844ff10850047fb07083e1b7a7327b5fbaa32f812a34", "16111a8f97c6a4d11735511099aaf841e19b91aee10972e02a1b44230b2f4a77"),
 }
 
 
 def test_small_tensor_golden(tmp_path):
-    """Golden values come from the pre-change code; small tensors use the same formulas (exact)."""
+    """Golden values regenerated for the 2-D grid sampler (1-D tensors are strips)."""
     p = _golden_file(tmp_path)
     assert list(read_safetensors(p)) == GOLD_STATS
     for name, shape, vals in read_values(p):

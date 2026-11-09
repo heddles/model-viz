@@ -9,8 +9,19 @@ import numpy as np
 
 from model_viz.readers import count_nonfinite, read_values
 
-MAX_POINTS = 256
+MAX_POINTS = 16384
+GRID = 128
 BIG = 1e30
+
+
+def _grid_indices(rows: int, cols: int) -> tuple[np.ndarray, np.ndarray]:
+    """Evenly spaced row and col indices (unique, ascending), at most MAX_POINTS pairs."""
+    nr = min(rows, GRID)
+    nc = min(cols, MAX_POINTS // nr)
+    nr = min(rows, MAX_POINTS // nc)
+    ri = np.linspace(0, rows - 1, nr).round().astype(np.int64)
+    ci = np.linspace(0, cols - 1, nc).round().astype(np.int64)
+    return ri, ci
 
 
 def sample_tensor(shape: tuple[int, ...], values: Any) -> tuple[list[list[float]], int]:
@@ -28,21 +39,24 @@ def sample_tensor(shape: tuple[int, ...], values: Any) -> tuple[list[list[float]
     n = int(values.size)
     if n == 0:
         return [[0.0, 0.0, 0.0]], 0
-    k = min(n, MAX_POINTS)
-    idx = np.linspace(0, n - 1, k).astype(np.int64)
+    rows = shape[0] if len(shape) > 1 and shape[0] > 0 else 1
+    cols = max(n // rows, 1)
+    if rows * cols != n:
+        rows, cols = 1, n
+    ri, ci = _grid_indices(rows, cols)
+    idx = (ri[:, None] * cols + ci[None, :]).reshape(-1)
     bad = count_nonfinite(values)
     s_vals = np.asarray(gather(idx)).astype(np.float64)
+    xs = np.repeat(ri, ci.size) / max(rows - 1, 1)
+    ys = np.tile(ci, ri.size) / max(cols - 1, 1)
     keep = np.isfinite(s_vals)
     if not keep.all():
-        idx, s_vals = idx[keep], s_vals[keep]
-    if idx.size == 0:
+        xs, ys, s_vals = xs[keep], ys[keep], s_vals[keep]
+    if s_vals.size == 0:
         return [[0.0, 0.0, 0.0]], bad
     s_vals = np.clip(s_vals, -BIG, BIG)
     z = np.sign(s_vals) * np.log1p(np.abs(s_vals)) / np.log1p(BIG)  # absolute magnitude
-    rows = shape[0] if shape and shape[0] > 0 else 1
-    cols = max(n // rows, 1)
-    x = (idx // cols) / max(rows - 1, 1)
-    y = (idx % cols) / max(cols - 1, 1)
+    x, y = xs, ys
     arr = np.stack([x, y, z], axis=1).astype(np.float64)
     arr = np.where(np.isfinite(arr), arr, 0.0)
     return [[float(a), float(b), float(c)] for a, b, c in arr], bad
