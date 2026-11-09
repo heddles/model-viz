@@ -12,6 +12,7 @@ from typing import NamedTuple
 import numpy as np
 
 from model_viz.readers import read_gguf, read_safetensors
+from model_viz.sharded import model_stem
 
 logger = logging.getLogger(__name__)
 
@@ -149,8 +150,8 @@ def ids_for_paths(files: Iterable[Path]) -> dict[str, Path]:
     names = {p.name for p in files}
     counts: dict[str, int] = {}
     for p in files:
-        counts[p.stem] = counts.get(p.stem, 0) + 1
-    return {(p.stem if counts[p.stem] == 1 and p.stem not in names else p.name): p for p in files}
+        counts[model_stem(p)] = counts.get(model_stem(p), 0) + 1
+    return {(model_stem(p) if counts[model_stem(p)] == 1 and model_stem(p) not in names else p.name): p for p in files}
 
 
 def correlations(models: Iterable[Path], benchmarks: dict[str, dict[str, float]]) -> list[dict]:
