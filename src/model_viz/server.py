@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from model_viz.sharded import is_index, model_stem, path_signature, referenced_names
 from model_viz.render import render_png
 from model_viz.fingerprint import model_fingerprint
+from model_viz.sculpture import build_sculpture
 from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, ids_for_paths, read_benchmarks
 from model_viz.readers import (
@@ -239,6 +240,14 @@ def h_fingerprint(handler: "Handler", m: re.Match) -> tuple[int, object]:
         raise ApiError(422, f"cannot read model: {exc}") from exc
 
 
+def h_sculpture(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+    try:
+        return 200, build_sculpture(model_fingerprint(path))
+    except (ValueError, OSError) as exc:
+        raise ApiError(422, f"cannot read model: {exc}") from exc
+
+
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
     mid = unquote(m.group(1))
     # A present-but-empty ?tensor= is a client error; repeated names are
@@ -330,6 +339,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/view/([^/]+)$"), h_view_model),
     ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
     ("GET", re.compile(r"^/api/models/([^/]+)/fingerprint$"), h_fingerprint),
+    ("GET", re.compile(r"^/api/models/([^/]+)/sculpture$"), h_sculpture),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
     ("GET", re.compile(r"^/static/(viewer\.js)$"), h_static),
