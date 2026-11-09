@@ -95,6 +95,7 @@ def render_model(model_id: str, rows: list[dict]) -> str:
     parts.append(
         '<section class="sculpture">\n<h2>Model sculpture</h2>\n'
         f'<canvas id="sculpture-gl" width="720" height="480" data-model="{e(quote(model_id, safe=""), quote=True)}" '
+        f'data-sculpture-url="{e("/api/models/" + quote(model_id, safe="") + "/sculpture", quote=True)}" '
         'aria-label="3D sculpture of the whole model"></canvas>\n'
         '<p id="sculpture-status" role="status">Loading sculpture...</p>\n'
         "<noscript>Enable JavaScript for the sculpture; the rest of the page still works.</noscript>\n"
