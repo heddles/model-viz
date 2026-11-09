@@ -58,8 +58,13 @@ def _safe(x: float, default: float = 0.0) -> float:
     return float(np.clip(x, -1e30, 1e30)) if math.isfinite(x) else default
 
 
+def _gather(values: Any, idx: np.ndarray) -> Any:
+    # ndarray.take copies the whole (memmapped) array; fancy indexing copies only idx.
+    return values.reshape(-1)[idx] if isinstance(values, np.ndarray) else values.take(idx)
+
+
 def _read(values: Any, lo: int, hi: int) -> np.ndarray:
-    x = np.asarray(values.take(np.arange(lo, hi)), dtype=np.float64)
+    x = np.asarray(_gather(values, np.arange(lo, hi)), dtype=np.float64)
     return np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
 
 
@@ -99,7 +104,7 @@ def _spectral(shape: tuple[int, ...], n: int, values: Any) -> float | None:
 
     ri, ci = pick(rows), pick(cols)
     idx = (ri[:, None] * cols + ci[None, :]).ravel()
-    sub = np.nan_to_num(np.asarray(values.take(idx), dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+    sub = np.nan_to_num(np.asarray(_gather(values, idx), dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
     sub = sub.reshape(len(ri), len(ci))
     with np.errstate(all="ignore"):
         e = np.linalg.svd(sub, compute_uv=False) ** 2
