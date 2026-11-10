@@ -124,13 +124,43 @@
     return S;
   }
 
+  function eta(secs) {
+    if (secs < 90) return Math.max(1, Math.round(secs)) + " s";
+    return Math.round(secs / 60) + " min";
+  }
+  // Poll /terrain/status while the terrain request (which does the work) is open.
+  function poll(c, say) {
+    var su = c.getAttribute("data-status-url");
+    if (!su) return function () {};
+    var t0 = Date.now(), stopped = false, timer = null;
+    function tick() {
+      if (stopped) return;
+      fetch(su).then(function (r) { return r.ok ? r.json() : null; }).then(function (s) {
+        if (stopped || !s) return;
+        if (s.state === "computing") {
+          var el = (Date.now() - t0) / 1000;
+          var left = s.done > 0 ? eta(el * (s.total - s.done) / s.done) + " left" : "estimating\u2026";
+          say("Computing terrain: " + s.done + " of " + s.total + " tensors, about " + left);
+        } else if (s.state === "error") {
+          say("Terrain computation failed.");
+        }
+      }).catch(function () {}).then(function () {
+        if (!stopped) timer = setTimeout(tick, 1000);
+      });
+    }
+    tick();
+    return function () { stopped = true; if (timer) clearTimeout(timer); };
+  }
+
   function load(c) {
     var say = statusOf(c), url = c.getAttribute("data-terrain-url");
     if (!url) { say("Could not load terrain: missing data-terrain-url."); return Promise.resolve(null); }
+    var stop = poll(c, say);
     return fetch(url).then(function (r) {
+      stop();
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
-    }).then(function (d) {
+    }, function (e) { stop(); throw e; }).then(function (d) {
       var H = d.heights || [], ok = d.layers && d.layers.length && d.bins && H.length, flat = [];
       if (ok) H.forEach(function (row) { row.forEach(function (v) { flat.push(v); }); });
       if (!ok || !flat.length || flat.some(function (v) { return typeof v !== "number" || !isFinite(v); })) {

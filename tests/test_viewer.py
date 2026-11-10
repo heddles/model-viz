@@ -93,9 +93,9 @@ def test_view_model_page(base):  # noqa: F811
     st, body, h = get(base + "/view/good")
     assert st == 200 and h["Content-Type"] == "text/html; charset=utf-8"
     for n in ("a", "b"):
-        assert f'<img src="/api/models/good/render.png?tensor={n}"' in body
+        assert f'<img data-src="/api/models/good/render.png?tensor={n}"' in body
     assert "float" in body.lower() or "F32" in body
-    assert "2×3" in body and "<td>2</td>" in body or "2×3" in body
+    assert "2×3" in body and "<img src=" not in body
 
 
 def test_view_model_quoting(tmp_path):
@@ -106,7 +106,7 @@ def test_view_model_quoting(tmp_path):
         srv.shutdown()
         srv.server_close()
     assert st == 200
-    assert 'src="/api/models/my%20model/render.png?tensor=layer%2F0%20w%3Cx%3E"' in body
+    assert 'data-src="/api/models/my%20model/render.png?tensor=layer%2F0%20w%3Cx%3E"' in body
     assert "layer/0 w&lt;x&gt;" in body and "<x>" not in body
 
 
@@ -155,7 +155,7 @@ def test_styled_cards_large_images():
     for page in (render_index([]), render_model("s1", rows)):
         assert "<style" in page
         assert "http://" not in page.replace("http://www.w3.org", "")
-        assert "<script" not in page or '<script src="/static/viewer.js"' in page
+        assert "<script" not in page or '<script src="/static/viewer.js"' in page or '<script src="/static/model.js"' in page
     page = render_model("s1", rows)
     assert '<section class="tensor">' in page and "<h2>w&lt;1&gt;</h2>" in page
     assert "render.png" in page and "image-rendering:pixelated" in page
@@ -265,3 +265,20 @@ def test_index_compare_link(tmp_path):
         srv.shutdown()
         srv.server_close()
     assert "/compare?a=" in idx and '<form action="/compare"' in idx
+
+
+def test_header_only_markup_and_lazy_groups(base):  # noqa: F811
+    st, body, _ = get(base + "/view/good")
+    assert st == 200
+    assert "<img src=" not in body and 'data-src="/api/models/good/render.png?tensor=a"' in body
+    assert '<details class="layer-group"' in body and "<details class=\"layer-group\" open" not in body
+    assert '<script src="/static/model.js"' in body
+    assert 'data-status-url="/api/models/good/terrain/status"' in body
+    assert 'data-stat="mean"' in body
+
+
+def test_static_scripts_progress_hooks(base):  # noqa: F811
+    st, js, _ = get(base + "/static/terrain.js")
+    assert st == 200 and "data-status-url" in js and "tensors" in js and "left" in js
+    st, js, _ = get(base + "/static/model.js")
+    assert st == 200 and "data-src" in js and "/tensors" in js and "toggle" in js

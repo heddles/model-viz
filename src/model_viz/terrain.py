@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 
 import numpy as np
 
@@ -64,6 +65,23 @@ def channel_sumsq(values, shape, axis: int, chunk: int | None = None) -> np.ndar
     return acc
 
 
+def _counted(name: str, shape: tuple[int, ...], hidden: int) -> bool:
+    layer, role = classify(name)
+    if layer is None or len(shape) < 2 or hidden not in shape or 0 in shape:
+        return False
+    return shape[hidden_axis(role, shape, hidden)] == hidden
+
+
+def counted_tensors(headers, hidden: int | None = None) -> list[str]:
+    """Names of the tensors model_terrain reads, from (name, shape) pairs or
+    (name, dtype, shape) header rows alone."""
+    pairs = [(h[0], tuple(h[-1])) for h in headers]
+    hid = terrain_hidden(pairs) if hidden is None else hidden
+    if hid == 0:
+        return []
+    return [n for n, s in pairs if _counted(n, s, hid)]
+
+
 def terrain_summary(heights, layers, hidden: int) -> dict:
     neutral = {"median": 0.0, "roughness": 0.0, "depth_trend": 0.0, "ridges": [], "steps": []}
     h = np.asarray(heights, float)
@@ -104,7 +122,7 @@ def terrain_summary(heights, layers, hidden: int) -> dict:
             "ridges": ridges[:MAX_RIDGES], "steps": steps[:MAX_STEPS]}
 
 
-def model_terrain(path, chunk: int | None = None) -> dict:
+def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int], None] | None = None) -> dict:
     shapes = [(n, tuple(s)) for n, s, _ in read_values(path)]
     hidden = terrain_hidden(shapes)
     if hidden == 0:
@@ -114,18 +132,27 @@ def model_terrain(path, chunk: int | None = None) -> dict:
     edges = bin_edges(hidden, bins)
     sums: dict[int, np.ndarray] = {}
     counts: dict[int, int] = {}
+    total = len(counted_tensors(shapes, hidden))
+    done = 0
+    if progress:
+        progress(0, total)
     for name, shape, values in read_values(path):
         shape = tuple(shape)
         layer, role = classify(name)
-        if layer is None or len(shape) < 2 or hidden not in shape or values.size == 0:
+        if not _counted(name, shape, hidden):
+            continue
+        if values.size == 0:
             continue
         axis = hidden_axis(role, shape, hidden)
-        if shape[axis] != hidden:
-            continue
         s = channel_sumsq(values, shape, axis, chunk)
         sums[layer] = sums.get(layer, 0) + s
         counts[layer] = counts.get(layer, 0) + int(values.size) // hidden
         del values
+        done += 1
+        if progress:
+            progress(done, total)
+    if progress and done < total:
+        progress(total, total)
     layers = sorted(sums)
     if not layers:
         return {"version": TERRAIN_VERSION, "hidden": hidden, "bins": bins, "layers": [],

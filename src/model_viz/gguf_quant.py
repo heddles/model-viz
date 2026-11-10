@@ -105,6 +105,18 @@ class GgufValues:
         s = ITEMSIZE[self._dt]
         return _float_values(self._dt, np.asarray(self._mm[lo * s : hi * s]))
 
+    def read_span(self, lo: int, hi: int) -> np.ndarray:
+        """float32 values of elements [lo, hi), any bounds: one contiguous read."""
+        lo, hi = max(0, int(lo)), min(self.size, int(hi))
+        if hi <= lo:
+            return np.zeros(0, dtype=np.float32)
+        if not self._quant:
+            return self._span(lo, hi)
+        be = self._be
+        a = lo // be * be
+        b = min(self.size, -(-hi // be) * be)
+        return self._span(a, b)[lo - a : hi - a]
+
     def take(self, idx) -> np.ndarray:
         idx = np.asarray(idx, dtype=np.int64)
         if idx.size == 0:
