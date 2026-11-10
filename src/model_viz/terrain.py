@@ -16,9 +16,14 @@ FLOOR = 1e-12
 
 
 def terrain_hidden(shapes: list[tuple[str, tuple[int, ...]]]) -> int:
-    for name, shape in shapes:
-        if classify(name)[1] == "embed" and len(shape) >= 1:
-            return int(shape[-1])
+    embeds = [(n, s) for n, s in shapes
+              if classify(n)[1] == "embed" and len(s) >= 1 and "per_layer" not in n]
+    for key in ("token_embd.weight", "embed_tokens"):
+        for name, shape in embeds:
+            if key in name:
+                return int(shape[-1])
+    if embeds:
+        return int(embeds[0][1][-1])
     c = Counter(int(d) for _, s in shapes if len(s) >= 2 for d in s)
     if not c:
         return 0
