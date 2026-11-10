@@ -1257,3 +1257,47 @@ def test_guide_link_empty_dir(tmp_path):
         assert b'href="/guide"' in b
     finally:
         srv.shutdown(); srv.server_close(); t.join(5)
+
+
+@pytest.fixture
+def layered(tmp_path):
+    d = tmp_path / "lm"
+    d.mkdir()
+    write_st(d / "lay.safetensors", [("model.layers.0.self_attn.q_proj.weight", B),
+                                     ("model.layers.2.mlp.up_proj.weight", B)])
+    write_st(d / "nolay.safetensors", [("a", A)])
+    (d / "bad.safetensors").write_bytes(struct.pack("<Q", 1 << 60) + b"{}")
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+    t.join(5)
+
+
+@pytest.mark.parametrize("q", ["abc", "-1", "", "1.5", "99", "9" * 40])
+@pytest.mark.parametrize("m", ["GET", "HEAD"])
+def test_view_layer_invalid(layered, q, m):
+    st, h, b = _http(layered, m, f"/view/lay?layer={q}")
+    assert st == 400 and h["content-type"].startswith("text/html")
+    if m == "GET":
+        assert "valid layers: 0\u20132".encode() in b
+
+
+def test_view_layer_valid(layered):
+    for p in ("/view/lay", "/view/lay?layer=0", "/view/lay?layer=1", "/view/lay?layer=2"):
+        assert _http(layered, "GET", p)[0] == 200
+
+
+def test_view_layer_no_layers_is_400(layered):
+    # Documented behaviour: a model without layers rejects any ?layer= with 400.
+    for q in ("0", "abc", ""):
+        st, _, b = _http(layered, "GET", f"/view/nolay?layer={q}")
+        assert st == 400 and b"no layers" in b
+    assert _http(layered, "GET", "/view/nolay")[0] == 200
+
+
+def test_view_layer_error_order(layered):
+    assert _http(layered, "GET", "/view/nope?layer=abc")[0] == 404
+    assert _http(layered, "GET", "/view/bad?layer=abc")[0] == 422
