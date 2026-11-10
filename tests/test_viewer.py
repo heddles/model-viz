@@ -1,7 +1,7 @@
 import urllib.error
 import urllib.request
 
-from model_viz.viewer import render_index
+from model_viz.viewer import render_index, render_model
 from tests.test_server import base  # noqa: F401
 
 
@@ -282,3 +282,76 @@ def test_static_scripts_progress_hooks(base):  # noqa: F811
     assert st == 200 and "data-status-url" in js and "tensors" in js and "left" in js
     st, js, _ = get(base + "/static/model.js")
     assert st == 200 and "data-src" in js and "/tensors" in js and "toggle" in js
+
+
+def _hf64(layers=5, ridge=False, step_from=None):
+    import numpy as np
+    r = np.random.default_rng(0)
+    h = 64
+    t = [("model.embed_tokens.weight", r.normal(size=(20, h)))]
+    for i in range(layers):
+        p = f"model.layers.{i}."
+        s = 10.0 if step_from is not None and i >= step_from else 1.0
+        mats = {"self_attn.q_proj.weight": (h, h), "mlp.gate_proj.weight": (2 * h, h),
+                "mlp.down_proj.weight": (h, 2 * h)}
+        for n, shp in mats.items():
+            a = r.normal(size=shp) * s
+            if ridge:
+                if shp[1] == h:
+                    a[:, 40:56] *= 5
+                else:
+                    a[40:56, :] *= 5
+            t.append((p + n, a))
+    return t
+
+
+def _page(tmp_path, tensors):
+    import json
+    import urllib.request
+    srv, base = _local(tmp_path, {"m.safetensors": tensors})
+    try:
+        s = json.load(urllib.request.urlopen(base + "/api/models/m/terrain")).get("summary")
+        with urllib.request.urlopen(base + "/view/m") as resp:
+            return resp.status, resp.read().decode(), s
+    finally:
+        srv.shutdown()
+
+
+def test_findings_ridge(tmp_path):
+    st, body, s = _page(tmp_path, _hf64(ridge=True))
+    assert s["ridges"], s
+    assert st == 200 and "1 ridge found." in body and "No ridges found." not in body
+    a, b = s["ridges"][0]["channels"]
+    assert f"Ridge: channels {a} to {b}" in body
+
+
+def test_findings_step(tmp_path):
+    st, body, s = _page(tmp_path, _hf64(step_from=3))
+    assert s["steps"], s
+    assert "Step between layer 2 and layer 3: jumps up" in body
+
+
+def test_findings_smooth(tmp_path):
+    import numpy as np
+    t = [(n, np.ones(a.shape)) for n, a in _hf64()]
+    st, body, s = _page(tmp_path, t)
+    assert st == 200 and "No ridges found." in body and "No steps found." in body
+
+
+def test_findings_degenerate(tmp_path):
+    import numpy as np
+    st, body, s = _page(tmp_path, [("w", np.ones(4))])
+    assert st == 200 and s is None and "No findings:" in body
+
+
+def test_render_findings_unit():
+    from model_viz.viewer import render_findings
+    out = render_findings({"note": "<b>x</b>", "summary": {
+        "median": float("nan"), "roughness": 0.1, "depth_trend": 0.0, "ridges": [], "steps": []}})
+    assert "&lt;b&gt;" in out and "<b>" not in out and "n/a" in out
+    assert "No ridges found." in out and "No steps found." in out and "flat" in out
+    assert "No findings" in render_findings(None)
+    out = render_findings({"summary": {"ridges": [{"channels": [40, 56], "height": 0.4}],
+                                        "steps": [{"after_layer": 2, "before_layer": 3, "jump": -0.5}]}})
+    assert "channels 40 to 56" in out and "layer 2 and layer 3: jumps down" in out
+    assert "<section" in render_model("m", [{"name": "a", "dtype": "F32", "shape": [1]}])

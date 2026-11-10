@@ -321,6 +321,9 @@ def h_compare(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, HtmlBody(render_compare(ids["a"], ids["b"]))
 
 
+VIEW_SYNC_ELEMENTS = 16_000_000  # larger models never block the page on the terrain
+
+
 def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
     mid = unquote(m.group(1))
     path = resolve(handler.server.models_dir, mid)
@@ -330,7 +333,32 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
         rows = [{"name": n, "dtype": d, "shape": list(s)} for n, d, s in tensor_headers(path)]
     except (ValueError, OSError) as exc:
         return 422, HtmlBody(render_error_page("Cannot read model", f"cannot read model: {exc}"))
-    return 200, HtmlBody(render_model(mid, rows))
+    terrain = None
+    if rows:
+        try:
+            key = (str(path.resolve()), path_signature(path))  # signature taken before reading
+            jobs = handler.server.jobs
+            elems = 0
+            for r in rows:
+                n = 1
+                for d in r["shape"]:
+                    n *= d
+                elems += n
+            if elems <= VIEW_SYNC_ELEMENTS or jobs.status(key, path)["state"] == "ready":
+                terrain = jobs.get(key, path)
+            else:
+                # Big model: keep the page header-only fast; compute in the background.
+                def warm() -> None:
+                    try:
+                        jobs.get(key, path)
+                    except Exception:  # noqa: BLE001 - background warm-up only
+                        pass
+                threading.Thread(target=warm, daemon=True).start()
+                terrain = {"note": "The terrain of this large model is still being computed; "
+                                   "reload this page in a little while for the findings."}
+        except (ValueError, OSError):
+            terrain = None
+    return 200, HtmlBody(render_model(mid, rows, terrain))
 
 
 def h_terrain(handler: "Handler", m: re.Match) -> tuple[int, object]:
