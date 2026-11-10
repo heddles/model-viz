@@ -195,3 +195,18 @@ def test_errors(srv):
     write_st(d / "flat.safetensors", [("model.layers.0.norm.weight", np.ones(4))])
     st, body = get(base + "flat/terrain")
     assert st == 200 and body["hidden"] == 0 and body["layers"] == [] and body["heights"] == []
+
+
+def test_per_layer_embed_ignored(tmp_path):
+    r = np.random.default_rng(7)
+    t = [("per_layer_token_embd.weight", r.normal(size=(6, 5))),
+         ("token_embd.weight", r.normal(size=(6, 8))),
+         ("blk.0.attn_q.weight", r.normal(size=(8, 8))),
+         ("blk.0.ffn_up.weight", r.normal(size=(16, 8)))]
+    assert T.terrain_hidden([(n, a.shape) for n, a in t]) == 8
+    assert T.terrain_hidden([("per_layer_token_embd.weight", (6, 5)), ("a", (9, 3)), ("b", (9, 3))]) == 9
+    write_st(tmp_path / "m.safetensors", t)
+    body = T.model_terrain(tmp_path / "m.safetensors")
+    assert body["hidden"] == 8
+    assert body["layers"] and body["heights"]
+    assert np.isfinite(np.array(body["heights"])).all()
