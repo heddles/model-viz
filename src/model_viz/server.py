@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from model_viz.sharded import is_index, model_stem, path_signature, referenced_names
 from model_viz.render import SIZE, render_png
-from model_viz.fingerprint import model_distances, model_fingerprint
+from model_viz.fingerprint import classify, model_distances, model_fingerprint
 from model_viz.diskcache import DiskCache, default_cache_dir, finite
 from model_viz.jobs import TerrainJobs
 from model_viz.terrain import model_terrain
@@ -324,6 +324,23 @@ def h_compare(handler: "Handler", m: re.Match) -> tuple[int, object]:
 VIEW_SYNC_ELEMENTS = 16_000_000  # larger models never block the page on the terrain
 
 
+def _check_layer(path: str, rows: list[dict]) -> str | None:
+    """Return an error message if ?layer= is present and invalid, else None."""
+    q = parse_qs(urlsplit(path).query, keep_blank_values=True)
+    if "layer" not in q:
+        return None
+    v = q["layer"][0]
+    layers = {classify(r["name"])[0] for r in rows} - {None}
+    if not layers:
+        return "this model has no layers"
+    lo, hi = min(layers), max(layers)
+    if not (v.isascii() and v.isdigit()) or len(v) > 9:
+        return f"layer must be a non-negative integer (valid layers: {lo}\u2013{hi})"
+    if not lo <= int(v) <= hi:
+        return f"layer {int(v)} is out of range (valid layers: {lo}\u2013{hi})"
+    return None
+
+
 def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
     mid = unquote(m.group(1))
     path = resolve(handler.server.models_dir, mid)
@@ -333,6 +350,9 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
         rows = [{"name": n, "dtype": d, "shape": list(s)} for n, d, s in tensor_headers(path)]
     except (ValueError, OSError) as exc:
         return 422, HtmlBody(render_error_page("Cannot read model", f"cannot read model: {exc}"))
+    bad = _check_layer(handler.path, rows)
+    if bad is not None:
+        return 400, HtmlBody(render_error_page("Invalid layer", bad))
     terrain = None
     if rows:
         try:
