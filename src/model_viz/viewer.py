@@ -142,6 +142,14 @@ def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
+def _overlap(a, b) -> bool:
+    """Do channel ranges [lo, hi) a and b overlap?"""
+    try:
+        return a[0] < b[1] and b[0] < a[1]
+    except (TypeError, IndexError, KeyError):
+        return False
+
+
 def render_findings(terrain: object) -> str:
     """Plain-text terrain findings, rendered server-side (no JS needed)."""
     e = html.escape
@@ -170,6 +178,25 @@ def render_findings(terrain: object) -> str:
             items.append(f"Ridge: channels {_int(ch[0])} to {_int(ch[1])}, height {_fmt(r.get('height'))}")
     else:
         items.append("No ridges found.")
+    nl = s.get("norm_ridges")
+    nridges = [r for r in nl if isinstance(r, dict)] if isinstance(nl, list) else []
+    nrows = t.get("norms")
+    has_norms = isinstance(nrows, list) and any(r is not None for r in nrows)
+    if nridges:
+        items.append(f"{_plural(len(nridges), 'norm ridge')} found.")
+        wch = [r.get("channels") for r in ridges]
+        for r in nridges:
+            ch = r.get("channels")
+            ch = ch if isinstance(ch, (list, tuple)) and len(ch) >= 2 else (None, None)
+            line = f"Norm ridge: channels {_int(ch[0])} to {_int(ch[1])}, height {_fmt(r.get('height'))}"
+            hit = next((w for w in wch if isinstance(w, (list, tuple)) and len(w) >= 2 and _overlap(ch, w)), None)
+            if hit is not None:
+                line += f" \u2014 same channels as the weight ridge at channels {_int(hit[0])} to {_int(hit[1])}"
+            items.append(line)
+    elif has_norms:
+        items.append("No norm ridges found.")
+    else:
+        items.append("No norm gains found.")
     sl = s.get("steps")
     steps = [r for r in sl if isinstance(r, dict)] if isinstance(sl, list) else []
     if steps:

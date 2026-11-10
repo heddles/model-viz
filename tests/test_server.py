@@ -1065,7 +1065,7 @@ def test_terrain_summary_keys(terr):
                                    ("model.layers.1.mlp.up_proj.weight", np.arange(1, 81, dtype="f4").reshape(8, 10))])
     for _ in range(2):
         b = json.loads(body(url + "/api/models/m/terrain"))
-        assert set(b["summary"]) == {"median", "roughness", "depth_trend", "ridges", "steps"}
+        assert set(b["summary"]) == {"median", "roughness", "depth_trend", "ridges", "steps", "norm_ridges"}
     assert len(calls) == 1
 
 
