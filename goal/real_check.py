@@ -70,7 +70,7 @@ def check_model(base: str, entry: dict, pid: int, max_rss: float) -> None:
     mid = entry["id"]
     listed = {m.get("id"): m for m in rget(base, "/api/models")}
     gc.need(mid in listed, f"not listed by /api/models (got {sorted(map(str, listed))[:8]})")
-    gc.need("error" not in listed[mid], f"listed with an error: {listed[mid]['error']}")
+    gc.need("error" not in listed[mid], f"listed with an error: {listed[mid].get('error')}")
     gc.need(listed[mid].get("format") == entry["format"], f"format {listed[mid].get('format')!r}")
     rows = rget(base, f"/api/models/{mid}/tensors")
     gc.need(isinstance(rows, list) and rows, "no tensors")
@@ -146,10 +146,10 @@ def main() -> int:
                     check_model(base, {**e, "id": mid}, proc.pid, args.max_rss_gib)
                     print(f"REAL {e['id']}: PASS ({time.time() - t0:.0f}s)", flush=True)
                     passed += 1
-                except gc.Fail as f:
+                except Exception as f:  # noqa: BLE001  (a crash is a FAIL line, never a traceback and no REAL line)
                     log.seek(0)
                     tail = log.read()[-400:].decode(errors="replace").strip().replace("\n", " | ")
-                    print(f"REAL {e['id']}: FAIL {f}" + (f"  [server log: {tail}]" if tail else ""), flush=True)
+                    print(f"REAL {e['id']}: FAIL {type(f).__name__ + ': ' if not isinstance(f, gc.Fail) else ''}{f}" + (f"  [server log: {tail}]" if tail else ""), flush=True)
             finally:
                 proc.terminate()
                 try:
