@@ -192,7 +192,7 @@ def render_guide() -> str:
         "quantized copies keep their terrain. Use /compare to put two models side by side.</p></section>\n"
         "<section><h2>What it does not say</h2>\n"
         "<p>The terrain is not a measure of capability or accuracy. "
-        "Whether shape predicts ability is an open question, and any such claim is unreliable below 10 models.</p></section>\n"
+        "Whether shape predicts ability is an open question, unreliable below 10 models.</p></section>\n"
         "<section><h2>Examples</h2>\n" + figs + "\n</section>\n"
         '<noscript>Enable JavaScript for the terrains.</noscript>\n'
         '<script src="/static/terrain.js" defer></script>'

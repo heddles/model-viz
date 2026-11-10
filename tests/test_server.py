@@ -1222,7 +1222,7 @@ def test_guide_page(base):
     t = b.decode().lower()
     for w in ["tensor", "dequantized", "layer", "channel", "log10", "rms", "ridge", "rough", "slope",
               "step", "level", "purpose", "quantiz", "not a measure of capability or accuracy",
-              "shape predicts ability is an open question", "unreliable below 10 models"]:
+              "shape predicts ability is an open question, unreliable below 10 models"]:
         assert w in t, w
     assert t.count("<figcaption>") >= 3
     urls = _re.findall(r'<canvas class="terrain-gl"[^>]*data-terrain-url="([^"]+)"', t)
