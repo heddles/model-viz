@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Callable
 
@@ -11,7 +12,7 @@ from model_viz.fingerprint import _read, classify
 from model_viz.gguf_quant import STATS_CHUNK
 from model_viz.readers import read_values
 
-TERRAIN_VERSION = 2
+TERRAIN_VERSION = 3
 RIDGE_MIN = 0.15
 MAX_RIDGES = 5
 STEP_MIN = 0.1
@@ -72,6 +73,21 @@ def _counted(name: str, shape: tuple[int, ...], hidden: int) -> bool:
     return shape[hidden_axis(role, shape, hidden)] == hidden
 
 
+_QK_NORM = re.compile(r"(?:^|[._])[qk]_norm(?:[._]|$)|attn_[qk]_norm")
+
+
+def _is_gain(name: str, shape: tuple[int, ...], hidden: int) -> bool:
+    """A per-layer norm gain: a 1-D `.weight` of length hidden with role norm.
+    Biases are not gains; q_norm/k_norm (per-head) are excluded."""
+    layer, role = classify(name)
+    if layer is None or role != "norm" or len(shape) != 1 or shape[0] != hidden:
+        return False
+    low = name.lower()
+    if not low.endswith(".weight") or _QK_NORM.search(low):
+        return False
+    return True
+
+
 def counted_tensors(headers, hidden: int | None = None) -> list[str]:
     """Names of the tensors model_terrain reads, from (name, shape) pairs or
     (name, dtype, shape) header rows alone."""
@@ -82,8 +98,40 @@ def counted_tensors(headers, hidden: int | None = None) -> list[str]:
     return [n for n, s in pairs if _counted(n, s, hid)]
 
 
-def terrain_summary(heights, layers, hidden: int) -> dict:
-    neutral = {"median": 0.0, "roughness": 0.0, "depth_trend": 0.0, "ridges": [], "steps": []}
+def _ridges(e, hidden: int) -> list[dict]:
+    """Maximal runs of bins where e >= RIDGE_MIN, tallest first (not truncated)."""
+    B = len(e)
+    ridges = []
+    b = 0
+    while b < B:
+        if e[b] >= RIDGE_MIN:
+            a = b
+            while b + 1 < B and e[b + 1] >= RIDGE_MIN:
+                b += 1
+            ridges.append({"bins": [a, b], "channels": [a * hidden // B, (b + 1) * hidden // B],
+                           "height": float(e[a:b + 1].max())})
+        b += 1
+    ridges.sort(key=lambda r: -r["height"])
+    return ridges
+
+
+def _norm_ridges(norms, B: int, hidden: int) -> list[dict]:
+    rows = [r for r in norms or [] if r is not None]
+    if not rows:
+        return []
+    try:
+        n = np.asarray(rows, float)
+    except (ValueError, TypeError):
+        return []
+    if n.ndim != 2 or n.shape[1] != B or not np.isfinite(n).all():
+        return []
+    dev = n - np.median(n, axis=1)[:, None]
+    return _ridges(np.median(dev, axis=0), hidden)[:MAX_RIDGES]
+
+
+def terrain_summary(heights, layers, hidden: int, norms=None) -> dict:
+    neutral = {"median": 0.0, "roughness": 0.0, "depth_trend": 0.0, "ridges": [], "steps": [],
+               "norm_ridges": []}
     h = np.asarray(heights, float)
     if h.ndim != 2 or h.size == 0 or not np.isfinite(h).all():
         return neutral
@@ -96,18 +144,7 @@ def terrain_summary(heights, layers, hidden: int) -> dict:
         t = np.arange(L) / (L - 1)
         tc = t - t.mean()
         trend = float((tc * (m - m.mean())).sum() / (tc ** 2).sum())
-    e = np.median(dev, axis=0)
-    ridges = []
-    b = 0
-    while b < B:
-        if e[b] >= RIDGE_MIN:
-            a = b
-            while b + 1 < B and e[b + 1] >= RIDGE_MIN:
-                b += 1
-            ridges.append({"bins": [a, b], "channels": [a * hidden // B, (b + 1) * hidden // B],
-                           "height": float(e[a:b + 1].max())})
-        b += 1
-    ridges.sort(key=lambda r: -r["height"])
+    ridges = _ridges(np.median(dev, axis=0), hidden)
     steps = []
     if L > 1:
         d = np.diff(m)
@@ -119,7 +156,8 @@ def terrain_summary(heights, layers, hidden: int) -> dict:
                               "jump": float(d[i - 1])})
         steps.sort(key=lambda x: -abs(x["jump"]))
     return {"median": float(np.median(h)), "roughness": float(dev.std()), "depth_trend": trend,
-            "ridges": ridges[:MAX_RIDGES], "steps": steps[:MAX_STEPS]}
+            "ridges": ridges[:MAX_RIDGES], "steps": steps[:MAX_STEPS],
+            "norm_ridges": _norm_ridges(norms, B, hidden)}
 
 
 def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int], None] | None = None) -> dict:
@@ -132,6 +170,8 @@ def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int],
     edges = bin_edges(hidden, bins)
     sums: dict[int, np.ndarray] = {}
     counts: dict[int, int] = {}
+    nsum: dict[int, np.ndarray] = {}
+    ncount: dict[int, int] = {}
     total = len(counted_tensors(shapes, hidden))
     done = 0
     if progress:
@@ -139,6 +179,11 @@ def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int],
     for name, shape, values in read_values(path):
         shape = tuple(shape)
         layer, role = classify(name)
+        if _is_gain(name, shape, hidden) and values.size == hidden:
+            nsum[layer] = nsum.get(layer, 0) + channel_sumsq(values, shape, 0, chunk)
+            ncount[layer] = ncount.get(layer, 0) + 1
+            del values
+            continue
         if not _counted(name, shape, hidden):
             continue
         if values.size == 0:
@@ -156,17 +201,24 @@ def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int],
     layers = sorted(sums)
     if not layers:
         return {"version": TERRAIN_VERSION, "hidden": hidden, "bins": bins, "layers": [],
-                "heights": [], "note": NOTE_NO_LAYERS}
+                "heights": [], "norms": [], "note": NOTE_NO_LAYERS}
     heights = []
     for L in layers:
         s = np.add.reduceat(sums[L], edges[:-1])
         nb = counts[L] * np.diff(edges)
         h = np.log10(np.maximum(np.sqrt(s / nb), FLOOR))
         heights.append([float(v) for v in h])
+    norms = []
+    for L in layers:
+        if L not in nsum:
+            norms.append(None)
+            continue
+        g = np.add.reduceat(nsum[L], edges[:-1]) / (ncount[L] * np.diff(edges))
+        norms.append([float(v) for v in np.log10(np.maximum(np.sqrt(g), FLOOR))])
     out = {"version": TERRAIN_VERSION, "hidden": hidden, "bins": bins,
-           "layers": [int(L) for L in layers], "heights": heights}
+           "layers": [int(L) for L in layers], "heights": heights, "norms": norms}
     # Degenerate payloads (no hidden / no layers) deliberately omit "summary".
-    out["summary"] = terrain_summary(heights, out["layers"], hidden)
+    out["summary"] = terrain_summary(heights, out["layers"], hidden, norms=norms)
     flat = [v for row in heights for v in row]
     if len(flat) > 1 and all(np.isfinite(flat)) and len(set(flat)) == 1:
         out["note"] = NOTE_FLAT

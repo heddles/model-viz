@@ -28,4 +28,4 @@ def guide_example(name: str) -> dict:
         heights.append(row)
     layers = list(range(_LAYERS))
     return {"version": TERRAIN_VERSION, "hidden": _HIDDEN, "bins": _BINS, "layers": layers,
-            "heights": heights, "summary": terrain_summary(heights, layers, _HIDDEN)}
+            "heights": heights, "norms": [None] * _LAYERS, "summary": terrain_summary(heights, layers, _HIDDEN)}
