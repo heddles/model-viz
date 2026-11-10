@@ -52,7 +52,7 @@ def main() -> int:
     ap.add_argument("--size", default="1280x900", help="viewport WxH")
     ap.add_argument("--wait-ms", type=int, default=2000, help="extra settle time for WebGL")
     args = ap.parse_args()
-    paths = args.path or (["/view"] if args.models_dir else ["/view", "/view/s1", "/view/fam_a", "/view/feat", "/compare?a=fam_a&b=fam_b", "/guide"])
+    paths = args.path or (["/view"] if args.models_dir else ["/view", "/view/s1", "/view/fam_a", "/view/feat", "/compare?a=fam_a&b=fam_b", "/compare?a=fam_a&b=fam_a_q4", "/guide"])
     width, height = (int(v) for v in args.size.split("x"))
     try:
         from playwright.sync_api import sync_playwright

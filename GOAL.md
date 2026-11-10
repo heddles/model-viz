@@ -116,6 +116,33 @@ not say.
 - Words, not jargon, and short. The 3D view itself stays clean (no axes inside it, as above):
   labels, readouts and findings sit next to it or float over it only while pointing.
 
+**Say what the features mean, and how sure that is**
+
+Describing the geometry ("a band of channels that is high in all layers") is not an
+explanation. A person wants to know what a ridge, a rough model or a step says about the model.
+`goal/reference/interpretation.md` is the source for that: per feature, what is known (with the
+papers), what it may mean for this model, what it does not mean, how to check it here, and a
+confidence label.
+- The guide has one section per feature in that file, anchored as `/guide#ridges`, `#norms`,
+  `#roughness`, `#depth`, `#steps`, `#level`, `#similar`, `#quantization` and `#spectral`.
+  Each section gives the meaning, the confidence label, what it does not mean, and its sources
+  as links.
+- Every finding next to a terrain says what it may mean in one sentence, carries its confidence
+  label ("well established", "plausible" or "not known"), and links to its guide section.
+- Claim nothing that file does not support. The terrain measures weights, and most of the
+  research measures activations: say "consistent with", not "is". Call a ridge "large", not
+  "important". Never present a feature as a measure of capability or accuracy.
+- Let the model show its own evidence, so a reading can be checked instead of taken on trust:
+  - **What makes a ridge:** each ridge and each terrain cell can be broken down into the roles,
+    layers and tensors that contribute to it (`roles` and `layers` on ridges,
+    `/terrain/cell`). Hover shows the top contributor, and clicking opens it.
+  - **Norm gains:** the normalization weights are 1-D, so the terrain does not count them. But
+    outlier dimensions are best documented exactly there. Show each layer's per-channel norm
+    gains as a thin band alongside the terrain (`norms`), with their own ridges.
+  - **Measured quantization change:** on `/compare` of two terrains with the same grid, show
+    where they differ (`/api/analysis/terrain-diff`), so "quantization changed these channels"
+    is measured, not assumed.
+
 **Fingerprint, not just statistics**
 - Per tensor: scale (RMS), tail weight (kurtosis, outlier fraction), spectral decay for 2-D
   tensors, and a position-aware profile (norm per input channel, resampled to a fixed length).
@@ -182,11 +209,16 @@ below. Each outcome has an id; the check prints one `PASS` or `FAIL` line per ou
 | G24 | A big model's page answers from the header, the terrain reports progress, and the terrain survives a restart in the disk cache |
 | G25 | The terrain comes with a summary: level, roughness, depth trend, ridges and steps, exactly as defined |
 | G26 | The viewer explains itself: a guide with examples, findings and hover next to the terrain, a page per layer |
+| G27 | A ridge or a cell can be broken down into the roles, layers and tensors that make it |
+| G28 | The terrain carries the per-channel norm gains of each layer, with their ridges |
+| G29 | Two terrains on the same grid can be differenced cell by cell |
+| G30 | The guide and the findings say what each feature means, with confidence labels and sources |
 
-Build in this order: G15-G16, then G17-G18, then G19-G21, then G22-G23, then G24-G26. Each step
-consumes the one before it: the terrain and the fingerprint read the same per-channel norms, and
-the analysis uses both. G24 comes first of the last three: nobody learns from a page that does
-not load.
+Build in this order: G15-G16, then G17-G18, then G19-G21, then G22-G23, then G24-G26, then
+G27-G30. Each step consumes the one before it: the terrain and the fingerprint read the same
+per-channel norms, and the analysis uses both. G24 comes first of G24-G26: nobody learns from a
+page that does not load. G30 comes last of G27-G30: its explanations point at the evidence
+G27-G29 add.
 
 ## Contract
 
@@ -230,8 +262,8 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
   "metric": string}`: a symmetric matrix of finite distances over the fingerprints of all listed
   models, zero on the diagonal.
 - `GET /api/models/<id>/terrain` -> `{"version": int, "hidden": int, "bins": int,
-  "layers": [int, ...], "heights": [[number, ...], ...], "summary": {...}}`: the whole-model
-  terrain.
+  "layers": [int, ...], "heights": [[number, ...], ...], "norms": [...], "summary": {...}}`:
+  the whole-model terrain.
   - Shapes are in PyTorch order, `[out, in]` (a GGUF tensor's stored dimensions reversed).
   - `hidden` is the last dimension of the token embedding (role `embed`); without one, the most
     common dimension among the tensors with two or more dimensions.
@@ -247,9 +279,10 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
     `layers[i]` and all channels in bin `b`, `S` is the sum of squared weights and `N` their count.
   - Deterministic. Weights x10 raise every height by exactly 1. Streamed one tensor at a time,
     so a model larger than RAM works; cache it like the fingerprint.
-  - `summary`: `{"median", "roughness", "depth_trend", "ridges", "steps"}`, computed from
-    `heights` alone. Let `m_i` be the median of row `i` (the median of an even count is the mean
-    of the middle two) and `L` the number of rows.
+  - `summary`: `{"median", "roughness", "depth_trend", "ridges", "steps", "norm_ridges"}`,
+    computed from `heights` (and `norms` for `norm_ridges`; ridge `roles` and `layers` need the
+    weights). Let `m_i` be the median of row `i` (the median of an even count is the mean of the
+    middle two) and `L` the number of rows.
     - `median`: the median of all heights.
     - `roughness`: the population standard deviation, over all cells, of `heights[i][b] - m_i`.
     - `depth_trend`: the least-squares slope of `m_i` against `t_i = i / (L - 1)`, so it is the
@@ -261,6 +294,21 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
     - `steps`: for `i >= 1` let `d_i = m_i - m_(i-1)`. A step is a `d_i` with `|d_i| >= 0.1` and
       `|d_i| >= 3 * median(|d|)`. Each is `{"after_layer": layers[i-1], "before_layer":
       layers[i], "jump": d_i}`; at most 3, largest `|jump|` first.
+    - Each ridge also has `roles` and `layers`. Over the ridge's channels (all of its bins) and
+      all layers, let `S_r` be the sum of squared weights from counted tensors of role `r`.
+      Then `roles` is `{r: S_r / sum S}` for every role with `S_r > 0`; the values sum to 1.
+      `layers` lists the (up to) 3 layer indices with the largest sum of squared weights over
+      the ridge's channels, largest first.
+    - `norm_ridges`: the `ridges` rule (without `roles` and `layers`) applied to the rows of
+      `norms` that are not `null`; `[]` when there are none.
+  - `norms`: one entry per entry of `layers`. The entry is `null` when that layer has no 1-D
+    tensor of role `norm` and length `hidden`. Otherwise it is `bins` numbers:
+    `log10(max(sqrt(S / N), 1e-12))` over all such norm tensors of the layer and the channels
+    in the bin, as for `heights`.
+  - `GET /api/models/<id>/terrain/cell?layer=<n>&bin=<b>` -> `{"layer", "bin", "channels":
+    [lo, hi], "height", "tensors": [{"name", "role", "share"}, ...]}`. The tensors are the
+    counted tensors of layer `n`. `share` is each tensor's sum of squared weights over the bin's
+    channels, divided by the total; shares sum to 1, largest first. Unknown layer or bin: 404.
   - `GET /api/models/<id>/terrain/status` -> `{"state", "done", "total"}`, without starting any
     work. `state` is `"missing"` (not computed and not cached), `"computing"`, `"ready"` or
     `"error"`; `done` and `total` count the counted tensors, `0 <= done <= total`, and
@@ -270,6 +318,14 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
   Entries are keyed by the model's resolved path and file signature and the payload version, are
   never pickles, and a damaged entry is recomputed. A new server on the same cache directory
   serves a cached terrain without reading the model's weights.
+- `GET /api/analysis/terrain-diff?a=<id>&b=<id>` -> `{"a", "b", "comparable": bool, ...}`. The
+  terrains are comparable when `hidden`, `bins` and `layers` are equal. If they are, it adds:
+  - `"diff": [[b - a per cell]]`;
+  - `"mean_abs"` and `"max_abs"`: the mean and the maximum of `|diff|`;
+  - `"top"`: up to 5 `{"layer", "bin", "channels", "diff"}`, largest `|diff|` first.
+
+  Otherwise it adds `"reason"`, a string. `/compare` uses this to show where two copies of one
+  model differ.
 - `GET /view/<id>?layer=<n>` -> the model page showing only layer `n`'s tensors (the target of a
   click on the terrain). `GET /guide` -> the guide page, linked from `/view`, every `/view/<id>`
   and `/compare`.
@@ -317,6 +373,10 @@ test. They are still required:
   page, progress, disk cache) on a synthetic file; only the real file shows the speed.
 - **Whether the explanations help.** G26 checks that the guide, findings and hover exist. Whether
   a newcomer can read a terrain with them is a `needs-human` call: show the screenshots.
+- **Whether the explanations are true.** G30 checks that each feature has its section, label and
+  sources, but not that the text is faithful to `goal/reference/interpretation.md`. A reviewer
+  compares them claim by claim. A claim that file does not support is a defect, even if it
+  sounds right.
 - **Enough models.** The claim "shape predicts ability" needs 20 or more real models from
   several families with benchmark scores. The check proves the method, not the finding.
 

@@ -803,27 +803,27 @@ def expected_summary(heights: list[list[float]], layers: list[int], hidden: int)
     return {"median": median(flat), "roughness": rough, "depth_trend": trend, "ridges": ridges, "steps": steps}
 
 
-FEAT_LAYERS, FEAT_RIDGE, FEAT_STEP_FROM = 6, (40, 43), 3
+FEAT_LAYERS, FEAT_RIDGE, FEAT_STEP_FROM, FEAT_NORM_RIDGE = 6, (40, 43), 3, (10, 11)
 
 
 def feature_weights() -> synth.Weights:
-    """6 layers, hidden 64: channels 40-43 are x6 in every layer (a ridge), layers 3-5 are x4 (a step)."""
+    """6 layers, hidden 64. Channels 40-43 are x6 in every layer's ffn_down only (a ridge made by
+    one role), layers 3-5 are x4 (a step), and every layer's norm gain is 8 at channels 10-11
+    (a norm ridge) and 1 elsewhere."""
     rng = random.Random(2468)
     out: synth.Weights = []
     for layer, role, shape in synth.layout(FEAT_LAYERS, 64):
         if role == "norm":
-            out.append((layer, role, shape, [1.0] * shape[0]))
+            out.append((layer, role, shape, [8.0 if c in FEAT_NORM_RIDGE else 1.0 for c in range(shape[0])]))
             continue
         rows, cols = shape
         vals = [rng.gauss(0, 0.02) for _ in range(rows * cols)]
-        if role != "embed":
-            axis = 0 if role in ("attn_o", "ffn_down") else 1
-            for i in range(rows):
+        if role == "ffn_down":
+            for i in range(FEAT_RIDGE[0], FEAT_RIDGE[1] + 1):
                 for j in range(cols):
-                    if FEAT_RIDGE[0] <= (i if axis == 0 else j) <= FEAT_RIDGE[1]:
-                        vals[i * cols + j] *= 6
-            if layer >= FEAT_STEP_FROM:
-                vals = [v * 4 for v in vals]
+                    vals[i * cols + j] *= 6
+        if role != "embed" and layer >= FEAT_STEP_FROM:
+            vals = [v * 4 for v in vals]
         out.append((layer, role, shape, vals))
     return out
 
@@ -859,7 +859,7 @@ def g25(base, w):
          f"feat: expected a terrain of {FEAT_LAYERS} layers x 64 channels")
     s = check_summary(t, "feat")
     need(len(s["ridges"]) >= 1 and s["ridges"][0]["channels"] == [FEAT_RIDGE[0], FEAT_RIDGE[1] + 1],
-         f"feat: channels {FEAT_RIDGE[0]}-{FEAT_RIDGE[1]} are x6 in every layer, so the top ridge must be there; got {s['ridges']}")
+         f"feat: channels {FEAT_RIDGE[0]}-{FEAT_RIDGE[1]} are x6 in every layer's ffn_down, so the top ridge must be there; got {s['ridges']}")
     need(len(s["steps"]) >= 1 and s["steps"][0]["after_layer"] == FEAT_STEP_FROM - 1 and close(s["steps"][0]["jump"], math.log10(4), 0.05),
          f"feat: layers {FEAT_STEP_FROM}+ are x4, so the top step must be +{math.log10(4):.2f} after layer {FEAT_STEP_FROM - 1}; got {s['steps']}")
     a, a10 = get(base, "/api/models/fam_a/terrain"), get(base, "/api/models/fam_a10/terrain")
@@ -884,6 +884,165 @@ def g26(base, w):
     need("?layer=" in page or "layer=" in page, "/view/fam_a: clicking the terrain must open that layer's tensors (/view/<id>?layer=<n>)")
     one = viewer_text(base, "/view/fam_a?layer=1")
     need("model.layers.1." in one and "model.layers.0." not in one, "/view/fam_a?layer=1 must show layer 1's tensors only")
+
+
+# ---------------------------------------------------------------- G27-G30: what the features mean
+
+
+def f32(vals: list[float]) -> list[float]:
+    return list(struct.unpack(f"<{len(vals)}f", struct.pack(f"<{len(vals)}f", *vals)))
+
+
+def channel_sums(ws: synth.Weights, hidden: int = 64) -> dict:
+    """{(layer, role, name): [sum of squared weights per hidden channel]} over counted tensors,
+    from the float32 values the fixture stored."""
+    out = {}
+    for layer, role, shape, vals in ws:
+        if layer is None or len(shape) < 2 or hidden not in shape:
+            continue
+        rows, cols = shape
+        axis = 0 if role in ("attn_o", "ffn_down") and rows == hidden else (1 if cols == hidden else 0)
+        acc = [0.0] * hidden
+        for k, v in enumerate(f32(vals)):
+            i, j = divmod(k, cols)
+            acc[i if axis == 0 else j] += v * v
+        out[(layer, role, synth.hf_name(layer, role))] = acc
+    return out
+
+
+def g27(base, w):
+    sums = channel_sums(feature_weights())
+    t = get(base, "/api/models/feat/terrain")
+    ridges = (t.get("summary") or {}).get("ridges") or []
+    need(ridges and ridges[0].get("channels") == [FEAT_RIDGE[0], FEAT_RIDGE[1] + 1],
+         f"feat: expected the top ridge at channels {FEAT_RIDGE[0]}-{FEAT_RIDGE[1]}; got {ridges}")
+    r = ridges[0]
+    lo, hi = r["channels"]
+    by_role: dict[str, float] = {}
+    by_layer: dict[int, float] = {}
+    for (layer, role, _), acc in sums.items():
+        x = sum(acc[lo:hi])
+        by_role[role] = by_role.get(role, 0.0) + x
+        by_layer[layer] = by_layer.get(layer, 0.0) + x
+    tot = sum(by_role.values())
+    roles = r.get("roles")
+    need(isinstance(roles, dict) and set(roles) == set(by_role),
+         f"feat ridge: roles {roles!r}, expected shares for {sorted(by_role)}")
+    for role, x in by_role.items():
+        need(close(roles[role], x / tot, 1e-4), f"feat ridge: roles[{role!r}] = {roles[role]!r}, expected {x / tot:.4f}")
+    need(roles.get("ffn_down", 0) > 0.8, f"feat: the ridge is made by ffn_down alone, so its share must dominate; got {roles}")
+    exp_layers = sorted(by_layer, key=lambda L: -by_layer[L])[:3]
+    need(r.get("layers") == exp_layers, f"feat ridge: layers {r.get('layers')!r}, expected {exp_layers} (largest first)")
+    layer, b = 4, 41
+    cell = get(base, f"/api/models/feat/terrain/cell?layer={layer}&bin={b}")
+    need(isinstance(cell, dict) and cell.get("layer") == layer and cell.get("bin") == b and cell.get("channels") == [41, 42],
+         f"/terrain/cell?layer=4&bin=41: {cell!r}")
+    need(close(cell.get("height"), t["heights"][t["layers"].index(layer)][b], 1e-9), "/terrain/cell height differs from the terrain's")
+    mine = {name: acc[41] for (L, _, name), acc in sums.items() if L == layer}
+    tot = sum(mine.values())
+    got = cell.get("tensors")
+    need(isinstance(got, list) and {g.get("name") for g in got} == set(mine),
+         f"/terrain/cell: tensors {[g.get('name') for g in got or []]}, expected the {len(mine)} counted tensors of layer {layer}")
+    need([g["share"] for g in got] == sorted((g["share"] for g in got), reverse=True), "/terrain/cell: tensors must be largest share first")
+    for g in got:
+        need(close(g.get("share"), mine[g["name"]] / tot, 1e-4), f"/terrain/cell: {g['name']} share {g.get('share')!r}, expected {mine[g['name']] / tot:.4f}")
+    need(got[0]["name"] == synth.hf_name(layer, "ffn_down") and got[0].get("role") == "ffn_down",
+         f"/terrain/cell: the top contributor at a ffn_down ridge must be {synth.hf_name(layer, 'ffn_down')}; got {got[0]}")
+    for q in ("layer=99&bin=0", "layer=0&bin=64"):
+        get(base, f"/api/models/feat/terrain/cell?{q}", ok=(404,))
+    page = viewer_text(base, "/view/feat", with_scripts=True)
+    need("/terrain/cell" in page, "/view/feat: hover must show the top contributor (from /terrain/cell)")
+
+
+def expected_norms(ws: synth.Weights, hidden: int = 64) -> list:
+    rows: dict[int, tuple[list[float], int]] = {}
+    for layer, role, shape, vals in ws:
+        if layer is None or role != "norm" or shape != (hidden,):
+            continue
+        s, n = rows.setdefault(layer, ([0.0] * hidden, 0))
+        for c, v in enumerate(f32(vals)):
+            s[c] += v * v
+        rows[layer] = (s, n + 1)
+    out = []
+    for layer in sorted({L for L, *_ in ws if L is not None}):
+        if layer not in rows:
+            out.append(None)
+            continue
+        s, n = rows[layer]
+        out.append([math.log10(max(math.sqrt(s[c] / n), 1e-12)) for c in range(hidden)])
+    return out
+
+
+def g28(base, w):
+    for mid, ws in (("feat", feature_weights()), ("fam_a", FIX["fam_a"])):
+        t = get(base, f"/api/models/{mid}/terrain")
+        exp = expected_norms(ws)
+        got = t.get("norms")
+        need(isinstance(got, list) and len(got) == len(exp), f"{mid}: norms must have one entry per layer; got {type(got).__name__}")
+        for i, (g, x) in enumerate(zip(got, exp)):
+            need(isinstance(g, list) and len(g) == 64, f"{mid}: norms[{i}] must be 64 numbers")
+            err = max(abs(a - b) for a, b in zip(g, x))
+            need(err <= 1e-5, f"{mid}: norms[{i}] off by up to {err:.3g} decades from log10 RMS of the norm gains per bin")
+    nr = (get(base, "/api/models/feat/terrain").get("summary") or {}).get("norm_ridges")
+    want = [FEAT_NORM_RIDGE[0], FEAT_NORM_RIDGE[1] + 1]
+    need(isinstance(nr, list) and len(nr) == 1 and nr[0].get("channels") == want and close(nr[0].get("height"), math.log10(8), 1e-5),
+         f"feat: every norm gain is 8 at channels {want[0]}-{want[1] - 1}, so norm_ridges must be one ridge there of height log10(8); got {nr}")
+    nr = (get(base, "/api/models/fam_a/terrain").get("summary") or {}).get("norm_ridges")
+    need(nr == [], f"fam_a: its norm gains are 1 +- 2%, so norm_ridges must be []; got {nr}")
+
+
+def g29(base, w):
+    a, q = get(base, "/api/models/fam_a/terrain"), get(base, "/api/models/fam_a_q4/terrain")
+    d = get(base, "/api/analysis/terrain-diff?a=fam_a&b=fam_a_q4")
+    need(isinstance(d, dict) and d.get("a") == "fam_a" and d.get("b") == "fam_a_q4" and d.get("comparable") is True,
+         f"terrain-diff fam_a vs its Q4_0 copy: {str(d)[:200]}")
+    exp = [[y - x for x, y in zip(ra, rb)] for ra, rb in zip(a["heights"], q["heights"])]
+    got = d.get("diff")
+    need(isinstance(got, list) and len(got) == len(exp) and all(isinstance(r, list) and len(r) == len(e) for r, e in zip(got, exp)),
+         "terrain-diff: diff must have the terrains' shape")
+    err = max(abs(x - y) for rg, re_ in zip(got, exp) for x, y in zip(rg, re_))
+    need(err <= 1e-9, f"terrain-diff: diff is off by {err:.3g} from b - a")
+    flat = [abs(v) for r in exp for v in r]
+    need(close(d.get("mean_abs"), sum(flat) / len(flat), 1e-9) and close(d.get("max_abs"), max(flat), 1e-9),
+         f"terrain-diff: mean_abs {d.get('mean_abs')!r} / max_abs {d.get('max_abs')!r}")
+    top = d.get("top")
+    cells = sorted(((abs(v), i, b) for i, r in enumerate(exp) for b, v in enumerate(r)), reverse=True)[:5]
+    need(isinstance(top, list) and len(top) == 5, f"terrain-diff: top must list 5 cells; got {top!r}")
+    for g, (_, i, b) in zip(top, cells):
+        need(close(abs(g.get("diff", 0)), abs(exp[i][b]), 1e-9) and g.get("channels") == [b, b + 1],
+             f"terrain-diff: top cell {g}, expected layer {a['layers'][i]} bin {b} diff {exp[i][b]:.4g}")
+    other = get(base, "/api/analysis/terrain-diff?a=fam_a&b=feat")
+    need(other.get("comparable") is False and isinstance(other.get("reason"), str) and "diff" not in other,
+         f"fam_a and feat have different layers, so they are not comparable; got {str(other)[:200]}")
+    get(base, "/api/analysis/terrain-diff?a=fam_a&b=nosuchmodel", ok=(404,))
+    page = viewer_text(base, "/compare?a=fam_a&b=fam_a_q4", with_scripts=True)
+    need("terrain-diff" in page, "/compare does not show where the two terrains differ (/api/analysis/terrain-diff)")
+
+
+GUIDE_ANCHORS = ("ridges", "norms", "roughness", "depth", "steps", "level", "similar", "quantization", "spectral")
+CONFIDENCE = ("well established", "plausible", "not known")
+
+
+def reference_sources() -> set[str]:
+    text = (Path(__file__).resolve().parent / "reference" / "interpretation.md").read_text()
+    return set(re.findall(r"https://(?:arxiv\.org/abs/\d{4}\.\d{4,5}|doi\.org/[^\s)]+)", text))
+
+
+def g30(base, w):
+    guide = viewer_text(base, "/guide")
+    low = guide.lower()
+    for a in GUIDE_ANCHORS:
+        need(re.search(rf"""id=["']{a}["']""", guide) is not None, f"/guide has no section #{a}")
+    for c in CONFIDENCE:
+        need(c in low, f"/guide never uses the confidence label '{c}'")
+    need("activation" in low and "consistent with" in low,
+         "/guide must say that the terrain measures weights while most research measures activations ('consistent with', not 'is')")
+    cited = {u for u in reference_sources() if u in guide}
+    need(len(cited) >= 8, f"/guide links {len(cited)} of the sources in goal/reference/interpretation.md; link each section's sources (at least 8)")
+    page = viewer_text(base, "/view/feat", with_scripts=True)
+    for a in ("ridges", "steps", "norms"):
+        need(f"/guide#{a}" in page, f"/view/feat: the {a} finding must link to /guide#{a}")
+    need(any(c in page.lower() for c in CONFIDENCE), "/view/feat: findings carry no confidence label")
 
 
 def corr_rows(base: str) -> dict:
@@ -941,6 +1100,10 @@ OUTCOMES = [
     ("G24", "big model: header-only page, terrain progress, disk cache across restarts", g24),
     ("G25", "terrain summary: level, roughness, depth trend, ridges, steps", g25),
     ("G26", "viewer explains itself: guide, findings, hover, page per layer", g26),
+    ("G27", "ridges and cells broken down by role, layer and tensor", g27),
+    ("G28", "terrain carries per-channel norm gains and their ridges", g28),
+    ("G29", "two terrains on one grid differenced cell by cell", g29),
+    ("G30", "guide and findings say what features mean, with confidence and sources", g30),
 ]
 
 
