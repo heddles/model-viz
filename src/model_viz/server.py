@@ -89,14 +89,17 @@ def _render_dim(query: dict[str, list[str]], key: str) -> int | None:
     vals = query.get(key)
     if not vals:
         return None
-    v = vals[0]
     err = ApiError(400, f"{key} must be an integer from 1 to {MAX_RENDER_DIM}")
-    if not _DIM_RE.fullmatch(v) or len(v) > 9:
-        raise err
-    n = int(v)
-    if n < 1 or n > MAX_RENDER_DIM:
-        raise err
-    return n
+    first = None
+    for v in vals:
+        if not _DIM_RE.fullmatch(v) or len(v) > 9:
+            raise err
+        n = int(v)
+        if n < 1 or n > MAX_RENDER_DIM:
+            raise err
+        if first is None:
+            first = n
+    return first
 
 
 def _entry(mid: str, p: Path) -> dict:
