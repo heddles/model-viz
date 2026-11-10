@@ -395,8 +395,9 @@ def _parse_gguf(f, size: int):
             elems *= d
             if elems > _GGUF_MAX_ELEMS:
                 raise ValueError(f"tensor {name!r}: element count too large")
-        if dtype in gguf_quant.BLOCK_BYTES and dims[0] % gguf_quant.BLOCK:
-            raise ValueError(f"tensor {name!r}: {dtype} row length not a multiple of 32")
+        be = gguf_quant.BLOCK_ELEMS.get(dtype)
+        if be and dims[0] % be:
+            raise ValueError(f"tensor {name!r}: {dtype} row length not a multiple of {be}")
         nbytes = gguf_quant.nbytes(dtype, elems)
         if offset % gguf_quant.ITEMSIZE.get(dtype, 1):
             raise ValueError(f"tensor {name!r}: offset {offset} misaligned for {dtype}")
