@@ -14,7 +14,7 @@ TERRAIN_VERSION = 1
 MAX_BINS = 64
 FLOOR = 1e-12
 NOTE_NO_HIDDEN = "No terrain: could not determine the hidden size from tensor shapes."
-NOTE_FLAT = "Flat terrain: all weights are constant (zero or identical), so there is no variation to show."
+NOTE_FLAT = "Flat terrain: all weights are constant (zero or identical) or non-finite, so there is no variation to show."
 NOTE_NO_LAYERS = "No terrain: no layers could be derived from tensor names."
 
 
@@ -93,6 +93,7 @@ def model_terrain(path, chunk: int | None = None) -> dict:
         heights.append([float(v) for v in h])
     out = {"version": TERRAIN_VERSION, "hidden": hidden, "bins": bins,
            "layers": [int(L) for L in layers], "heights": heights}
-    if len({v for row in heights for v in row}) == 1:
+    flat = [v for row in heights for v in row]
+    if len(flat) > 1 and all(np.isfinite(flat)) and len(set(flat)) == 1:
         out["note"] = NOTE_FLAT
     return out

@@ -260,3 +260,16 @@ def test_flat_note(srv, tmp_path):
 def test_varying_has_no_note(tmp_path):
     write_st(tmp_path / "a.safetensors", hf())
     assert "note" not in T.model_terrain(tmp_path / "a.safetensors")
+
+
+def test_no_flat_note_single_cell(tmp_path):
+    p = tmp_path / "s.safetensors"
+    write_st(p, hf(layers=1, hidden=1))
+    d = T.model_terrain(p)
+    assert d["bins"] == 1 and len(d["layers"]) == 1 and "note" not in d
+
+
+def test_flat_note_mentions_nonfinite(tmp_path):
+    p = tmp_path / "n.safetensors"
+    write_st(p, hf(scale=np.nan))
+    assert "non-finite" in T.model_terrain(p)["note"]
