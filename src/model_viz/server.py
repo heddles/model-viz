@@ -18,8 +18,9 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from model_viz.sharded import is_index, model_stem, path_signature, referenced_names
 from model_viz.render import render_png
 from model_viz.fingerprint import model_distances, model_fingerprint
+from model_viz.sculpture import build_sculpture
 from model_viz.shape import model_shape, tensor_entry, tensor_points
-from model_viz.analysis import correlations, ids_for_paths, read_benchmarks
+from model_viz.analysis import correlations, ids_for_paths, mantel_rows, read_benchmarks
 from model_viz.readers import (
     gguf_tensor_count,
     read_gguf,
@@ -250,6 +251,14 @@ def h_distances(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, {"models": ids, "matrix": model_distances(fps), "skipped": skipped}
 
 
+def h_sculpture(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+    try:
+        return 200, build_sculpture(model_fingerprint(path))
+    except (ValueError, OSError) as exc:
+        raise ApiError(422, f"cannot read model: {exc}") from exc
+
+
 def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
     mid = unquote(m.group(1))
     # A present-but-empty ?tensor= is a client error; repeated names are
@@ -285,6 +294,14 @@ def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, correlations(list_models(d), res.data)
 
 
+def h_mantel(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    d = handler.server.models_dir
+    res = read_benchmarks(d)
+    if res.reason:
+        handler.resp_headers["X-Benchmarks-Warning"] = res.reason
+    return 200, mantel_rows(list_models(d), res.data, res.reason)
+
+
 def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
     mid = unquote(m.group(1))
     name = parse_qs(urlsplit(handler.path).query).get("tensor", [""])[0]
@@ -317,7 +334,8 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 STATIC_DIR = Path(__file__).parent / "static"
-STATIC_FILES = {"viewer.js": b"application/javascript; charset=utf-8"}
+_JS = b"application/javascript; charset=utf-8"
+STATIC_FILES = {"viewer.js": _JS, "sculpture.js": _JS}
 
 
 def h_static(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -341,10 +359,12 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/view/([^/]+)$"), h_view_model),
     ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
     ("GET", re.compile(r"^/api/models/([^/]+)/fingerprint$"), h_fingerprint),
+    ("GET", re.compile(r"^/api/models/([^/]+)/sculpture$"), h_sculpture),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
-    ("GET", re.compile(r"^/static/(viewer\.js)$"), h_static),
+    ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
+    ("GET", re.compile(r"^/static/(viewer\.js|sculpture\.js)$"), h_static),
 ]
 
 

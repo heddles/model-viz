@@ -1,0 +1,12 @@
+{
+  "_comment": "Real models for the final check (real_check.py). Public, no token. Keep to ONE small file per entry: the factory sandbox has 20 GiB of disk and the download runs once per goal-attained pass. Add an entry only for a format the synthetic files cannot cover.",
+  "models": [
+    {
+      "id": "nemotron-q4km",
+      "repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
+      "files": ["Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"],
+      "format": "gguf",
+      "why": "GGUF with Q4_K, Q6_K and BF16 tensors and a hybrid architecture"
+    }
+  ]
+}

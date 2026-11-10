@@ -185,7 +185,12 @@ test. They are still required:
   covers Q8_0, Q4_0, BF16, F16 and FP8 only. Cross-check the rest against the `gguf` Python
   package (or llama.cpp) on slices of real files before trusting them.
 - **Real files.** The maintainer's Nemotron-3.5-Bolt Q4_K_M GGUF must read completely, with
-  finite statistics for all 720 tensors.
+  finite statistics for all 720 tensors. `python3 goal/real_check.py --python .venv/bin/python
+  --fetch --dir /tmp/real` downloads the models listed in `goal/real_models.json` and checks
+  them (listing, every tensor, shape, fingerprint, sculpture, three renders, peak memory). It is
+  the factory's final check: the verifier asks for it only at `GOAL: N/N` with no defect seen, a
+  `realcheck` step runs it in a sandbox, and the goal is not attained until it reports
+  `REAL: n/n`. A failure there outranks every other gap. Nobody else runs it.
 - **Memory.** Fingerprinting a model larger than RAM keeps memory flat, one tensor at a time.
 - **Enough models.** The claim "shape predicts ability" needs 20 or more real models from
   several families with benchmark scores. The check proves the method, not the finding.

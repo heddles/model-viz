@@ -92,6 +92,15 @@ def render_model(model_id: str, rows: list[dict]) -> str:
             "<noscript>Enable JavaScript for the 3D view; the images below still work.</noscript>\n"
             '</section>\n<script src="/static/viewer.js" defer></script>'
         )
+    parts.append(
+        '<section class="sculpture">\n<h2>Model sculpture</h2>\n'
+        f'<canvas id="sculpture-gl" width="720" height="480" data-model="{e(quote(model_id, safe=""), quote=True)}" '
+        f'data-sculpture-url="{e("/api/models/" + quote(model_id, safe="") + "/sculpture", quote=True)}" '
+        'aria-label="3D sculpture of the whole model"></canvas>\n'
+        '<p id="sculpture-status" role="status">Loading sculpture...</p>\n'
+        "<noscript>Enable JavaScript for the sculpture; the rest of the page still works.</noscript>\n"
+        '</section>\n<script src="/static/sculpture.js" defer></script>'
+    )
     for r in rows:
         name = str(r.get("name", ""))
         shape = r.get("shape") or []

@@ -834,3 +834,122 @@ def test_malformed_files_fast_422(tmp_path):
             assert time.monotonic() - t0 < 1
     finally:
         srv.shutdown()
+
+
+def test_mantel_endpoint(tmp_path):
+    rng = np.random.default_rng(2)
+    bench = {}
+    for i in range(5):
+        write_st(tmp_path / f"m{i}.safetensors", [
+            ("model.embed_tokens.weight", rng.normal(0, 0.1 * (i + 1), (8, 8)))])
+        bench[f"m{i}"] = {"zb": float(i * i), "ab": float(i)}
+    (tmp_path / "benchmarks.json").write_text(json.dumps(bench))
+    srv = make_server(tmp_path, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}/api/analysis/mantel"
+    try:
+        def get():
+            with urllib.request.urlopen(url) as r:
+                return r.status, r.read(), r.headers
+        st, body, _ = get()
+        assert st == 200 and get()[1] == body
+        rows = json.loads(body)
+        assert [r["benchmark"] for r in rows] == ["ab", "zb"]
+        for r in rows:
+            assert -1 <= r["r"] <= 1 and 0 <= r["p_value"] <= 1
+            assert r["permutations"] >= 999 and r["n"] == r["n_models"] == 5
+            assert r["unreliable"] is True and r["metric"]
+        # missing, then invalid
+        (tmp_path / "benchmarks.json").unlink()
+        st, body, _ = get()
+        row = json.loads(body)
+        assert st == 200 and len(row) == 1
+        assert row[0]["benchmark"] is None and row[0]["n_models"] == 0 and row[0]["reason"]
+        assert row[0]["r"] is None and row[0]["p_value"] is None
+        (tmp_path / "benchmarks.json").write_text("[")
+        st, body, h = get()
+        assert st == 200 and h["X-Benchmarks-Warning"]
+        assert json.loads(body)[0]["benchmark"] is None
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
+
+
+# ---- concurrent render.png ----
+@pytest.fixture
+def pair(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    write_st(d / "good.safetensors", [("b", B), ("a", A)])
+    servers = []
+    for _ in range(2):
+        srv = make_server(d, 0)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        servers.append((srv, t))
+    yield [f"http://127.0.0.1:{s.server_address[1]}" for s, _ in servers]
+    for srv, t in servers:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
+
+
+def _get_png(url):
+    with urllib.request.urlopen(url, timeout=20) as r:
+        return r.status, r.headers.get("Content-Type"), r.read()
+
+
+def _fan_out(urls):
+    out = [None] * len(urls)
+    barrier = threading.Barrier(len(urls), timeout=10)
+
+    def work(i):
+        try:
+            barrier.wait()
+            out[i] = _get_png(urls[i])
+        except Exception as e:  # reported in the main thread
+            out[i] = e
+
+    ts = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(len(urls))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(30)
+    assert not any(t.is_alive() for t in ts)
+    return out
+
+
+def test_concurrent_render_same_tensor(base):
+    url = f"{base}/api/models/good/render.png?tensor=b"
+    res = _fan_out([url] * 8)
+    for r in res:
+        assert not isinstance(r, Exception), r
+        assert r[0] == 200 and r[1] == "image/png"
+        assert r[2].startswith(b"\x89PNG")
+    assert len({r[2] for r in res}) == 1
+
+
+def test_concurrent_render_mixed_tensors(pair):
+    cold, warm = pair
+    path = "/api/models/good/render.png?tensor="
+    names = ["a", "b"] * 4
+    res = _fan_out([cold + path + n for n in names])
+    seq = {n: _get_png(warm + path + n) for n in "ab"}
+    assert seq["a"][2] != seq["b"][2]
+    for n, r in zip(names, res):
+        assert not isinstance(r, Exception), r
+        assert r[0] == 200 and r[1] == "image/png"
+        assert r[2] == seq[n][2]
+
+
+def test_render_missing_tensor_param(base):
+    try:
+        urllib.request.urlopen(f"{base}/api/models/good/render.png", timeout=20)
+        raise AssertionError("expected 400")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+        data = json.loads(e.read())
+    assert data["error"] == "missing tensor parameter"
+    assert {"a", "b"} <= set(data["tensors"])

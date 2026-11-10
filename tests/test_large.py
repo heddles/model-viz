@@ -100,6 +100,22 @@ def test_memory_bounded(big):
     assert len(pts) <= MAX_POINTS
 
 
+def test_fingerprint_memory_bounded(big):
+    from model_viz.fingerprint import model_fingerprint
+
+    p = big / "big.safetensors"
+    assert p.stat().st_size >= 64 * 1024**2
+    tracemalloc.start()
+    try:
+        fp = model_fingerprint(p)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 32 * 1024**2  # tensor is 64 MiB
+    assert [t["name"] for t in fp["tensors"]] == ["w"]
+    assert fp["vector"] and all(math.isfinite(v) for v in fp["vector"])
+
+
 def test_points_deterministic_and_capped(big):
     shape, vals = read_tensor(big / "big.safetensors", "w")
     a = tensor_points(shape, vals)

@@ -191,7 +191,8 @@ def test_3d_escaping_and_empty(tmp_path):
         assert "<b>" not in body
         assert f'data-model="{quote(mid, safe="")}"' in body
         st, body, _ = get(b + "/view/none")
-        assert "<canvas" not in body and "No tensors." in body
+        assert 'id="gl"' not in body and "No tensors." in body
+        assert 'id="sculpture-gl"' in body
     finally:
         srv.shutdown()
         srv.server_close()
@@ -217,3 +218,72 @@ def test_static_js(base):  # noqa: F811
     root = Path(__file__).parent.parent
     assert (root / "src/model_viz/static/viewer.js").exists()
     assert "static/*.js" in (root / "pyproject.toml").read_text()
+
+
+def test_sculpture_section_and_static(tmp_path):
+    srv, url = _local(tmp_path, {"my model.safetensors": [("a", [1.0])], "e.safetensors": []})
+    try:
+        st, body, _ = get(url + "/view/my%20model")
+        _, empty, _ = get(url + "/view/e")
+        st2, js, _ = get(url + "/static/sculpture.js")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert st == 200 and st2 == 200 and "sculpture-status" in js
+    assert '<canvas id="sculpture-gl"' in body and 'data-model="my%20model"' in body
+    assert "<h2>Model sculpture</h2>" in body and 'id="sculpture-status"' in body
+    assert '<script src="/static/sculpture.js"' in body
+    assert 'id="sculpture-gl"' in empty
+
+
+def _sculpture_url(body):
+    import html
+    import re
+    return html.unescape(re.search(r'data-sculpture-url="([^"]*)"', body).group(1))
+
+
+def test_sculpture_url_attr(tmp_path):
+    import json
+    import threading
+    from model_viz.server import make_server
+    from tests.test_server import write_st
+    from tests.test_sculpture import model
+    write_st(tmp_path / "m.safetensors", model(1))
+    srv = make_server(tmp_path, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        st, body, _ = get(root + "/view/m")
+        assert st == 200
+        u = _sculpture_url(body)
+        assert u == "/api/models/m/sculpture"
+        st, sb, _ = get(root + u)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert st == 200 and len(json.loads(sb)["vertices"]) >= 1
+
+
+def test_sculpture_url_quoted(tmp_path):
+    import json
+    from tests.test_sculpture import model
+    srv, url = _local(tmp_path, {"a b&c.safetensors": model(2)})
+    try:
+        st, body, _ = get(url + "/view/a%20b%26c")
+        assert st == 200
+        u = _sculpture_url(body)
+        assert "%20" in u and "%26" in u and "a b" not in u
+        assert 'data-sculpture-url="/api/models/a%20b%26c/sculpture"' in body
+        st, sb, _ = get(url + u)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert st == 200 and len(json.loads(sb)["vertices"]) >= 1
+
+
+def test_sculpture_js_uses_attr(base):  # noqa: F811
+    st, js, _ = get(base + "/static/sculpture.js")
+    assert st == 200
+    assert "data-sculpture-url" in js and "fetch(url)" in js
+    assert '"/api/models/"' not in js
+    assert "Could not load sculpture (" in js and "missing data-sculpture-url" in js
