@@ -6,6 +6,8 @@ import html
 import math
 from urllib.parse import quote
 
+from model_viz.guide import EXAMPLES
+
 
 _CSS = (
     "body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#222;background:#fafafa}"
@@ -18,6 +20,7 @@ _CSS = (
     "section.tensor img{display:block;margin-top:.75rem;width:384px;max-width:100%;height:auto;"
     "image-rendering:crisp-edges;image-rendering:pixelated}"
     "canvas.terrain-gl{display:block;max-width:100%;background:#fff;border:1px solid #ddd;border-radius:6px;touch-action:none;cursor:grab}"
+    "nav{margin-bottom:1rem}"
     ".compare{display:flex;gap:1rem;flex-wrap:wrap}"
     "canvas#gl{display:block;max-width:100%;background:#10131a;border-radius:6px;touch-action:none;cursor:grab}"
 )
@@ -28,6 +31,7 @@ def _head(title: str) -> str:
         "<!DOCTYPE html>\n"
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         f"<title>{html.escape(title)}</title>\n<style>{_CSS}</style>\n</head>\n<body>\n"
+        '<nav><a href="/guide">Guide</a></nav>\n'
     )
 
 
@@ -155,3 +159,42 @@ def render_model(model_id: str, rows: list[dict]) -> str:
             f'<img src="{src}" alt="{e(name)}" loading="lazy">\n</section>'
         )
     return _page(f"{model_id} - model-viz", "\n".join(parts))
+
+
+_CAPTIONS = {
+    "smooth": "Smooth: no ridge or step. Every layer and channel sits near the same height.",
+    "ridge": "One ridge: a narrow band of channels is higher than its neighbours in every layer.",
+    "step": "A step: the height jumps between two layers and stays there.",
+}
+
+
+def render_guide() -> str:
+    e = html.escape
+    figs = "\n".join(
+        f'<figure><canvas class="terrain-gl" id="example-{n}" width="720" height="480" '
+        f'data-terrain-url="/guide/examples/{n}.json" aria-label="Example terrain: {n}"></canvas>\n'
+        f'<figcaption>{e(_CAPTIONS[n])} <span class="terrain-status" role="status">Loading terrain...</span>'
+        "</figcaption></figure>"
+        for n in EXAMPLES
+    )
+    body = (
+        "<h1>Guide</h1>\n"
+        "<section><h2>How a file becomes the terrain</h2>\n"
+        "<p>Each tensor is read from the safetensors or GGUF file one at a time. Quantized weights "
+        "(GGUF Q8_0/Q4_0, FP8) are dequantized first. Weights are grouped by layer (rows) and by "
+        "hidden channel bin (columns). The height of a cell is the log10 of the RMS of the weights in it.</p></section>\n"
+        "<section><h2>What to look for</h2>\n"
+        "<p>Ridges: a band of channels that is high in all layers. Roughness: how far cells spread "
+        "around each layer's median. Slopes and steps: the level changing gradually with depth, or "
+        "jumping suddenly between two layers. Level: the overall height, which is the typical weight size.</p></section>\n"
+        "<section><h2>What it is for</h2>\n"
+        "<p>The purpose is comparing models and spotting structure at a glance, for example whether "
+        "quantized copies keep their terrain. Use /compare to put two models side by side.</p></section>\n"
+        "<section><h2>What it does not say</h2>\n"
+        "<p>The terrain is not a measure of capability or accuracy. "
+        "Whether shape predicts ability is an open question, and any such claim is unreliable below 10 models.</p></section>\n"
+        "<section><h2>Examples</h2>\n" + figs + "\n</section>\n"
+        '<noscript>Enable JavaScript for the terrains.</noscript>\n'
+        '<script src="/static/terrain.js" defer></script>'
+    )
+    return _page("Guide - model-viz", body)
