@@ -847,3 +847,71 @@ def test_server_kquant(tmp_path):
         srv.shutdown()
         srv.server_close()
         t.join(5)
+
+
+def test_q4k_hand_block():
+    SC = [1, 2, 3, 4, 37, 50, 45, 60]
+    MN = [5, 6, 7, 8, 41, 22, 63, 34]
+    blk = bytearray(144)
+    blk[0:2] = np.float16(2.0).tobytes()
+    blk[2:4] = np.float16(0.5).tobytes()
+    for j in range(4):  # ggml get_scale_min_k4 layout
+        blk[4 + j] = SC[j] | ((SC[j + 4] >> 4) << 6)
+        blk[8 + j] = MN[j] | ((MN[j + 4] >> 4) << 6)
+        blk[12 + j] = (SC[j + 4] & 15) | ((MN[j + 4] & 15) << 4)
+    lo = [[(l + 3 * g) % 16 for l in range(32)] for g in range(4)]
+    hi = [[(15 - l + 5 * g) % 16 for l in range(32)] for g in range(4)]
+    for g in range(4):
+        for l in range(32):
+            blk[16 + 32 * g + l] = lo[g][l] | (hi[g][l] << 4)
+    assert lo[0] != hi[0]
+    exp = (
+        [2.0 * 1 * q - 0.5 * 5 for q in lo[0]]
+        + [2.0 * 2 * q - 0.5 * 6 for q in hi[0]]
+        + [2.0 * 3 * q - 0.5 * 7 for q in lo[1]]
+        + [2.0 * 4 * q - 0.5 * 8 for q in hi[1]]
+        + [2.0 * 37 * q - 0.5 * 41 for q in lo[2]]
+        + [2.0 * 50 * q - 0.5 * 22 for q in hi[2]]
+        + [2.0 * 45 * q - 0.5 * 63 for q in lo[3]]
+        + [2.0 * 60 * q - 0.5 * 34 for q in hi[3]]
+    )
+    out = dequant_blocks("Q4_K", np.frombuffer(bytes(blk), np.uint8))
+    assert out.shape == (256,) and out.dtype == np.float32
+    assert np.array_equal(out, np.array(exp, np.float32))
+    assert out[0] == 2.0 * 1 * 0 - 2.5  # low nibble 0, sc 1, min 5
+    assert out[1] == 2.0 * 1 * 1 - 2.5  # low nibble 1
+    assert out[32] == 2.0 * 2 * 15 - 3.0  # high nibble 15, sc 2, min 6
+
+
+def test_q6k_hand_block():
+    SC = [3, -2, 5, -7, 1, -4, 6, -1, -3, 2, -5, 7, 4, -6, 1, -8]
+    blk = bytearray(210)
+    for i in range(128):
+        blk[i] = (i * 7 + 3) % 256
+    for i in range(64):
+        blk[128 + i] = (i * 13 + 5) % 256
+    blk[192:208] = np.array(SC, np.int8).tobytes()
+    blk[208:210] = np.float16(0.5).tobytes()
+    out = dequant_blocks("Q6_K", np.frombuffer(bytes(blk), np.uint8))
+    assert out.shape == (256,) and out.dtype == np.float32
+    # (index, hand-derived q, expected = 0.5 * scale * (q - 32)); covers both
+    # halves, all four qh shifts and both l//16 scale choices.
+    probes = [
+        (0, 19, 0.5 * 3 * -13), (16, 19, 0.5 * -2 * -13),
+        (32, 19, 0.5 * 5 * -13), (48, 19, 0.5 * -7 * -13),
+        (64, 0, 0.5 * 1 * -32), (80, 23, 0.5 * -4 * -9),
+        (96, 14, 0.5 * 6 * -18), (112, 53, 0.5 * -1 * 21),
+        (128, 19, 0.5 * -3 * -13), (144, 19, 0.5 * 2 * -13),
+        (160, 19, 0.5 * -5 * -13), (176, 19, 0.5 * 7 * -13),
+        (192, 44, 0.5 * 4 * 12), (208, 51, 0.5 * -6 * 19),
+        (224, 42, 0.5 * 1 * 10), (240, 17, 0.5 * -8 * -15),
+    ]
+    assert [p[2] for p in probes] == [
+        -19.5, 13.0, -32.5, 45.5, -16.0, 18.0, -54.0, -10.5,
+        19.5, -13.0, 32.5, -45.5, 24.0, -57.0, 5.0, 60.0,
+    ]
+    for i, _q, e in probes:
+        assert out[i] == e, i
+    q0 = [19, 42, 49, 8, 31, 38, 61, 4, 27, 34, 57, 0, 23, 46, 53, 12] * 2
+    exp = [0.5 * 3 * (q - 32) for q in q0[:16]] + [0.5 * -2 * (q - 32) for q in q0[16:]]
+    assert np.array_equal(out[:32], np.array(exp, np.float32))
