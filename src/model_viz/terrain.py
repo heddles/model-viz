@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 
+import json
+
 import numpy as np
 
 from model_viz.fingerprint import _read, classify
@@ -211,3 +213,30 @@ def cell_detail(cells: dict, terrain: dict, layer: int, bin: int) -> dict | None
     tensors.sort(key=lambda t: (-t["share"], t["name"]))
     return {"layer": layer, "bin": bin, "channels": [int(edges[bin]), int(edges[bin + 1])],
             "height": terrain["heights"][layers.index(layer)][bin], "tensors": tensors}
+
+
+def terrain_diff(a: dict, b: dict) -> dict:
+    """Raw b-a difference of two terrain payloads, or why they are not comparable."""
+    for name, t in (("a", a), ("b", b)):
+        if not t.get("heights"):
+            return {"comparable": False, "reason": str(t.get("note") or f"no terrain for {name}")}
+    for key, label in (("hidden", "hidden size"), ("bins", "bins"), ("layers", "layers")):
+        va, vb = a.get(key), b.get(key)
+        if key == "layers":
+            va, vb = [int(x) for x in va], [int(x) for x in vb]
+        else:
+            va, vb = int(va), int(vb)
+        if va != vb:
+            sa, sb = (json.dumps(va), json.dumps(vb)) if key == "layers" else (va, vb)
+            return {"comparable": False, "reason": f"{label} differ: {sa} vs {sb}" if key == "layers"
+                    else f"{label} differs: {sa} vs {sb}"}
+    d = np.asarray(b["heights"], dtype=float) - np.asarray(a["heights"], dtype=float)
+    layers, B, H = [int(x) for x in a["layers"]], int(a["bins"]), int(a["hidden"])
+    order = np.argsort(-np.abs(d).ravel(), kind="stable")[:5]
+    top = []
+    for k in order:
+        i, j = divmod(int(k), d.shape[1])
+        top.append({"layer": layers[i], "bin": j, "channels": [j * H // B, (j + 1) * H // B],
+                    "diff": float(d[i, j])})
+    return {"comparable": True, "layers": layers, "bins": B, "hidden": H, "diff": d.tolist(),
+            "mean_abs": float(np.abs(d).mean()), "max_abs": float(np.abs(d).max()), "top": top}
