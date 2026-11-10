@@ -102,6 +102,10 @@ def test_bad_ids(base, mid):
     assert 400 <= st < 500 and "error" in body
 
 
+def test_sculpture_removed(base):
+    assert req(base + "/api/models/good/sculpture")[0] == 404
+
+
 def test_paths_methods(base):
     assert req(base + "/nothing")[0] == 404
     assert req(base + "/api/models?x=1")[0] == 200
