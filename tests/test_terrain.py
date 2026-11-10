@@ -1,0 +1,197 @@
+import json
+import struct
+import threading
+import urllib.error
+import urllib.request
+
+import numpy as np
+import pytest
+
+from model_viz import server as srvmod
+from model_viz import terrain as T
+from model_viz.fingerprint import classify
+from model_viz.readers import read_values
+from model_viz.server import make_server
+from tests.test_distances import Q8_0, F32, q8
+from tests.test_fingerprint import write_st
+from tests.test_readers import build_gguf
+
+
+@pytest.fixture
+def srv(tmp_path):
+    s = make_server(tmp_path, 0)
+    th = threading.Thread(target=s.serve_forever, daemon=True)
+    th.start()
+    yield tmp_path, f"http://127.0.0.1:{s.server_address[1]}/api/models/", s
+    s.shutdown()
+    s.server_close()
+    th.join(5)
+
+
+def get(url):
+    try:
+        with urllib.request.urlopen(url) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def oracle(named, hidden):
+    """named: (name, ndarray) in PyTorch order -> {layer: heights}."""
+    bins = min(64, hidden)
+    S, N = {}, {}
+    for name, a in named:
+        layer, role = classify(name)
+        a = np.asarray(a, dtype=np.float32).astype(np.float64)
+        if layer is None or a.ndim < 2 or hidden not in a.shape:
+            continue
+        if role in ("attn_o", "ffn_down"):
+            ax = 0
+            if a.shape[0] != hidden:
+                continue
+        else:
+            ax = a.ndim - 1 if a.shape[-1] == hidden else list(a.shape).index(hidden)
+        S.setdefault(layer, np.zeros(hidden))
+        N[layer] = N.get(layer, 0) + a.size // hidden
+        for c in range(hidden):
+            S[layer][c] += (np.take(a, c, axis=ax) ** 2).sum()
+    out = {}
+    for L in sorted(S):
+        row = []
+        for b in range(bins):
+            lo, hi = b * hidden // bins, (b + 1) * hidden // bins
+            row.append(np.log10(max(np.sqrt(S[L][lo:hi].sum() / (N[L] * (hi - lo))), 1e-12)))
+        out[L] = row
+    return out
+
+
+def hf(seed=0, hidden=8, scale=1.0, layers=2):
+    r = np.random.default_rng(seed)
+    t = [("model.embed_tokens.weight", r.normal(size=(20, hidden)))]
+    for i in range(layers):
+        p = f"model.layers.{i}."
+        t += [(p + "self_attn.q_proj.weight", r.normal(size=(hidden, hidden))),
+              (p + "mlp.gate_proj.weight", r.normal(size=(2 * hidden, hidden))),
+              (p + "mlp.down_proj.weight", r.normal(size=(hidden, 2 * hidden))),
+              (p + "self_attn.o_proj.weight", r.normal(size=(hidden, hidden))),
+              (p + "input_layernorm.weight", r.normal(size=hidden))]
+    return [(n, a * scale) for n, a in t]
+
+
+def check(body, named, hidden):
+    exp = oracle(named, hidden)
+    assert body["hidden"] == hidden and body["bins"] == min(64, hidden)
+    assert body["layers"] == sorted(exp)
+    np.testing.assert_allclose(body["heights"], [exp[L] for L in body["layers"]], atol=1e-9)
+
+
+def test_hf_and_http(srv):
+    d, base, _ = srv
+    t = hf()
+    write_st(d / "m.safetensors", t)
+    st, body = get(base + "m/terrain")
+    assert st == 200 and set(body) == {"version", "hidden", "bins", "layers", "heights"}
+    assert body["layers"] == [0, 1]
+    check(body, t, 8)
+
+
+def test_no_embed_modal_dim_and_many_bins(tmp_path):
+    t = [("model.layers.0.self_attn.q_proj.weight", np.random.default_rng(1).normal(size=(100, 100)))]
+    write_st(tmp_path / "a.safetensors", t)
+    body = T.model_terrain(tmp_path / "a.safetensors")
+    check(body, t, 100)
+    assert body["bins"] == 64
+    e = T.bin_edges(100, 64)
+    assert e[0] == 0 and e[-1] == 100 and list(e) == [b * 100 // 64 for b in range(65)]
+    t2 = [("model.layers.0.mlp.gate_proj.weight", np.ones((12, 8))),
+          ("model.layers.0.mlp.up_proj.weight", np.ones((12, 8)))]
+    write_st(tmp_path / "b.safetensors", t2)
+    assert T.terrain_hidden([("x", (12, 8)), ("y", (12, 8)), ("z", (5, 3))]) == 12
+
+
+def test_square_attn_o_axis0(tmp_path):
+    r = np.random.default_rng(3)
+    t = [("model.embed_tokens.weight", r.normal(size=(6, 8))),
+         ("model.layers.0.self_attn.o_proj.weight", r.normal(size=(8, 8)) * np.arange(1, 9)[None, :])]
+    write_st(tmp_path / "m.safetensors", t)
+    body = T.model_terrain(tmp_path / "m.safetensors")
+    check(body, t, 8)
+    alt = [("model.layers.0.self_attn.o_proj.weight", t[1][1].T)]
+    assert not np.allclose(oracle(alt, 8)[0], body["heights"][0])
+
+
+def test_attn_o_skipped(tmp_path):
+    r = np.random.default_rng(4)
+    t = [("model.embed_tokens.weight", r.normal(size=(6, 8))),
+         ("model.layers.0.self_attn.o_proj.weight", r.normal(size=(4, 8))),
+         ("model.layers.1.self_attn.q_proj.weight", r.normal(size=(8, 8)))]
+    write_st(tmp_path / "m.safetensors", t)
+    body = T.model_terrain(tmp_path / "m.safetensors")
+    assert body["layers"] == [1]
+    check(body, t, 8)
+
+
+def test_gguf_q8(tmp_path):
+    r = np.random.default_rng(5)
+    ws = {"token_embd.weight": r.normal(size=(16, 32)),
+          "blk.0.attn_q.weight": r.normal(size=(32, 32)),
+          "blk.0.ffn_down.weight": r.normal(size=(32, 64)).T[:32].T if False else r.normal(size=(32, 64)),
+          "blk.1.ffn_up.weight": r.normal(size=(64, 32))}
+    ts = [(n, list(a.shape[::-1]), Q8_0, q8(a)) for n, a in ws.items()]
+    ts.append(("blk.0.attn_norm.weight", [32], F32, np.ones(32, "<f4")))
+    p = tmp_path / "m.gguf"
+    p.write_bytes(build_gguf(ts))
+    deq = [(n, np.asarray(v, dtype=np.float64).reshape(s)) for n, s, v in read_values(p)]
+    body = T.model_terrain(p)
+    check(body, deq, 32)
+    assert body["layers"] == [0, 1]
+
+
+def test_scale_and_zero(tmp_path):
+    write_st(tmp_path / "a.safetensors", hf())
+    write_st(tmp_path / "b.safetensors", hf(scale=10))
+    h1 = np.array(T.model_terrain(tmp_path / "a.safetensors")["heights"])
+    h10 = np.array(T.model_terrain(tmp_path / "b.safetensors")["heights"])
+    np.testing.assert_allclose(h10 - h1, 1.0, atol=1e-9)
+    write_st(tmp_path / "z.safetensors", hf(scale=0))
+    assert np.all(np.array(T.model_terrain(tmp_path / "z.safetensors")["heights"]) == -12.0)
+
+
+def test_chunking_and_bounded(tmp_path, monkeypatch):
+    r = np.random.default_rng(6)
+    t = hf() + [("model.layers.0.weird.a.weight", r.normal(size=(8, 3, 4))),
+                ("model.layers.1.weird.b.weight", r.normal(size=(3, 8, 4)))]
+    p = tmp_path / "m.safetensors"
+    write_st(p, t)
+    assert T.model_terrain(p, chunk=7) == T.model_terrain(p)
+    sizes = []
+    orig = T._read
+    monkeypatch.setattr(T, "_read", lambda v, lo, hi: (sizes.append(hi - lo), orig(v, lo, hi))[1])
+    T.model_terrain(p, chunk=40)
+    assert max(sizes) <= 40 and len(sizes) > 1
+
+
+def test_cache(srv, monkeypatch):
+    d, base, _ = srv
+    p = d / "m.safetensors"
+    write_st(p, hf())
+    calls = []
+    orig = srvmod.model_terrain
+    monkeypatch.setattr(srvmod, "model_terrain", lambda x: (calls.append(1), orig(x))[1])
+    get(base + "m/terrain")
+    get(base + "m/terrain")
+    assert len(calls) == 1
+    write_st(p, hf(hidden=8, layers=3))
+    st, body = get(base + "m/terrain")
+    assert len(calls) == 2 and body["layers"] == [0, 1, 2]
+
+
+def test_errors(srv):
+    d, base, _ = srv
+    assert get(base + "nope/terrain")[0] == 404
+    (d / "bad.safetensors").write_bytes(struct.pack("<Q", 1 << 60) + b"{}")
+    st, body = get(base + "bad/terrain")
+    assert st == 422 and body
+    write_st(d / "flat.safetensors", [("model.layers.0.norm.weight", np.ones(4))])
+    st, body = get(base + "flat/terrain")
+    assert st == 200 and body["hidden"] == 0 and body["layers"] == [] and body["heights"] == []

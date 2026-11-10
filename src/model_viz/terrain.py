@@ -1,0 +1,83 @@
+"""Per-layer, per-channel-bin RMS weight terrain (log10), streamed one tensor at a time."""
+
+from __future__ import annotations
+
+from collections import Counter
+
+import numpy as np
+
+from model_viz.fingerprint import _read, classify
+from model_viz.gguf_quant import STATS_CHUNK
+from model_viz.readers import read_values
+
+TERRAIN_VERSION = 1
+MAX_BINS = 64
+FLOOR = 1e-12
+
+
+def terrain_hidden(shapes: list[tuple[str, tuple[int, ...]]]) -> int:
+    for name, shape in shapes:
+        if classify(name)[1] == "embed" and len(shape) >= 1:
+            return int(shape[-1])
+    c = Counter(int(d) for _, s in shapes if len(s) >= 2 for d in s)
+    if not c:
+        return 0
+    return max(c, key=lambda d: (c[d], d))
+
+
+def hidden_axis(role: str, shape: tuple[int, ...], hidden: int) -> int:
+    if role in ("attn_o", "ffn_down"):
+        return 0
+    if shape[-1] == hidden:
+        return len(shape) - 1
+    return next(i for i, d in enumerate(shape) if d == hidden)
+
+
+def bin_edges(hidden: int, bins: int) -> np.ndarray:
+    return (np.arange(bins + 1, dtype=np.int64) * hidden) // bins
+
+
+def channel_sumsq(values, shape, axis: int, chunk: int | None = None) -> np.ndarray:
+    hidden = int(shape[axis])
+    n = int(values.size)
+    post = int(np.prod(shape[axis + 1:], dtype=np.int64))
+    step = max(1, (chunk or STATS_CHUNK) // post) * post
+    acc = np.zeros(hidden)
+    for lo in range(0, n, step):
+        hi = min(n, lo + step)
+        x = _read(values, lo, hi).reshape(-1, post)
+        g = lo // post + np.arange(x.shape[0])
+        acc += np.bincount(g % hidden, weights=(x * x).sum(1), minlength=hidden)
+    return acc
+
+
+def model_terrain(path, chunk: int | None = None) -> dict:
+    shapes = [(n, tuple(s)) for n, s, _ in read_values(path)]
+    hidden = terrain_hidden(shapes)
+    if hidden == 0:
+        return {"version": TERRAIN_VERSION, "hidden": 0, "bins": 0, "layers": [], "heights": []}
+    bins = min(MAX_BINS, hidden)
+    edges = bin_edges(hidden, bins)
+    sums: dict[int, np.ndarray] = {}
+    counts: dict[int, int] = {}
+    for name, shape, values in read_values(path):
+        shape = tuple(shape)
+        layer, role = classify(name)
+        if layer is None or len(shape) < 2 or hidden not in shape or values.size == 0:
+            continue
+        axis = hidden_axis(role, shape, hidden)
+        if shape[axis] != hidden:
+            continue
+        s = channel_sumsq(values, shape, axis, chunk)
+        sums[layer] = sums.get(layer, 0) + s
+        counts[layer] = counts.get(layer, 0) + int(values.size) // hidden
+        del values
+    layers = sorted(sums)
+    heights = []
+    for L in layers:
+        s = np.add.reduceat(sums[L], edges[:-1])
+        nb = counts[L] * np.diff(edges)
+        h = np.log10(np.maximum(np.sqrt(s / nb), FLOOR))
+        heights.append([float(v) for v in h])
+    return {"version": TERRAIN_VERSION, "hidden": hidden, "bins": bins,
+            "layers": [int(L) for L in layers], "heights": heights}
