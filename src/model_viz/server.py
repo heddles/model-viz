@@ -350,7 +350,9 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
     bad = _check_layer(handler.path, rows)
     if bad is not None:
         return 400, HtmlBody(render_error_page("Invalid layer", bad))
-    return 200, HtmlBody(render_model(mid, rows))
+    q = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
+    layer = int(q["layer"][0]) if "layer" in q else None
+    return 200, HtmlBody(render_model(mid, rows, layer))
 
 
 def h_terrain(handler: "Handler", m: re.Match) -> tuple[int, object]:

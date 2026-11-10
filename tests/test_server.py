@@ -1301,3 +1301,22 @@ def test_view_layer_no_layers_is_400(layered):
 def test_view_layer_error_order(layered):
     assert _http(layered, "GET", "/view/nope?layer=abc")[0] == 404
     assert _http(layered, "GET", "/view/bad?layer=abc")[0] == 422
+
+
+def test_layer_first_value_wins(tmp_path):
+    d = tmp_path / "m"
+    d.mkdir()
+    write_st(d / "lay.safetensors", [(f"model.layers.{i}.w", A) for i in range(3)])
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        u = f"http://127.0.0.1:{srv.server_address[1]}/view/lay"
+        with urllib.request.urlopen(u + "?layer=2&layer=0") as r:
+            h = r.read().decode()
+        assert "model.layers.2." in h and "model.layers.0." not in h
+        assert "Layer 2" in h and 'href="/view/lay"' in h
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
