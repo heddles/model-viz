@@ -64,7 +64,13 @@ def _gather(values: Any, idx: np.ndarray) -> Any:
 
 
 def _read(values: Any, lo: int, hi: int) -> np.ndarray:
-    x = np.asarray(_gather(values, np.arange(lo, hi)), dtype=np.float64)
+    if isinstance(values, np.ndarray):
+        raw = values.reshape(-1)[lo:hi]
+    elif hasattr(values, "read_span"):
+        raw = values.read_span(lo, hi)
+    else:
+        raw = _gather(values, np.arange(lo, hi))
+    x = np.asarray(raw, dtype=np.float64)
     return np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
 
 

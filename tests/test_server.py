@@ -999,7 +999,7 @@ def terr(tmp_path, monkeypatch):
     lock = threading.Lock()
     real = srvmod.model_terrain
 
-    def counting(p):
+    def counting(p, progress=None):
         with lock:
             calls.append(p)
         time.sleep(delay[0])

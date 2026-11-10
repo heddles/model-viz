@@ -6,6 +6,7 @@ import html
 import math
 from urllib.parse import quote
 
+from model_viz.fingerprint import classify
 from model_viz.guide import EXAMPLES
 
 
@@ -19,6 +20,7 @@ _CSS = (
     "td:first-child,th:first-child{text-align:left}"
     "section.tensor img{display:block;margin-top:.75rem;width:384px;max-width:100%;height:auto;"
     "image-rendering:crisp-edges;image-rendering:pixelated}"
+    "details.layer-group{margin:1rem 0}details.layer-group>summary{cursor:pointer;font-weight:600}"
     "canvas.terrain-gl{display:block;max-width:100%;background:#fff;border:1px solid #ddd;border-radius:6px;touch-action:none;cursor:grab}"
     "nav{margin-bottom:1rem}"
     ".compare{display:flex;gap:1rem;flex-wrap:wrap}"
@@ -38,10 +40,11 @@ def _head(title: str) -> str:
 def _terrain_canvas(model_id: str, canvas_id: str, label: str, group: str = "") -> str:
     e = html.escape
     url = "/api/models/" + quote(model_id, safe="") + "/terrain"
+    status_url = url + "/status"
     grp = f' data-group="{e(group, quote=True)}"' if group else ""
     return (
         f'<figure><canvas class="terrain-gl" id="{e(canvas_id, quote=True)}" width="720" height="480" '
-        f'data-terrain-url="{e(url, quote=True)}" data-model="{e(model_id, quote=True)}"{grp} '
+        f'data-terrain-url="{e(url, quote=True)}" data-status-url="{e(status_url, quote=True)}" data-model="{e(model_id, quote=True)}"{grp} '
         f'aria-label="{e("Terrain of " + label, quote=True)}"></canvas>\n'
         f'<figcaption>{e(label)} <span class="terrain-status" role="status">Loading terrain...</span></figcaption></figure>'
     )
@@ -146,18 +149,35 @@ def render_model(model_id: str, rows: list[dict]) -> str:
         + "\n<noscript>Enable JavaScript for the terrain; the rest of the page still works.</noscript>\n"
         '<script src="/static/terrain.js" defer></script>\n</section>'
     )
+    cols = ("mean", "std", "l2_norm", "zero_fraction", "nonfinite_count")
+    head = "".join(f"<th>{c}</th>" for c in ("name", "dtype", "shape") + cols)
+    groups: dict[object, list[str]] = {}
     for r in rows:
         name = str(r.get("name", ""))
         shape = r.get("shape") or []
         shape_s = "×".join(str(d) for d in shape) if shape else "scalar"
         src = f"/api/models/{quote(model_id, safe='')}/render.png?tensor={quote(name, safe='')}"
-        cols = ("mean", "std", "l2_norm", "zero_fraction", "nonfinite_count")
-        head = "".join(f"<th>{c}</th>" for c in ("name", "dtype", "shape") + cols)
-        cells = [e(name), e(str(r.get("dtype", ""))), e(shape_s)] + [_fmt(r.get(c)) for c in cols]
-        parts.append(
-            f"<section class=\"tensor\">\n<h2>{e(name)}</h2>\n<table>\n<tr>{head}</tr>\n<tr>{''.join(f'<td>{c}</td>' for c in cells)}</tr>\n</table>\n"
-            f'<img src="{src}" alt="{e(name)}" loading="lazy">\n</section>'
+        cells = [e(name), e(str(r.get("dtype", ""))), e(shape_s)]
+        stat_cells = "".join(f'<td data-stat="{c}">…</td>' for c in cols)
+        layer = classify(name)[0]
+        groups.setdefault(layer, []).append(
+            f'<section class="tensor">\n<h2>{e(name)}</h2>\n<table data-stats-for="{e(name, quote=True)}">\n<tr>{head}</tr>\n'
+            f"<tr>{''.join(f'<td>{c}</td>' for c in cells)}{stat_cells}</tr>\n</table>\n"
+            f'<img data-src="{src}" alt="{e(name)}" loading="lazy">\n</section>'
         )
+    if rows:
+        parts.append('<p id="stats-status" role="status">Loading statistics…</p>')
+    order = sorted((k for k in groups if k is not None)) + ([None] if None in groups else [])
+    for k in order:
+        label = "Other tensors" if k is None else f"Layer {k}"
+        n = len(groups[k])
+        parts.append(
+            f'<details class="layer-group" data-layer="{"other" if k is None else k}">\n'
+            f"<summary>{label} ({n} tensor{'s' if n != 1 else ''})</summary>\n"
+            + "\n".join(groups[k]) + "\n</details>"
+        )
+    if rows:
+        parts.append('<script src="/static/model.js" defer></script>')
     return _page(f"{model_id} - model-viz", "\n".join(parts))
 
 

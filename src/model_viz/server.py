@@ -18,6 +18,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from model_viz.sharded import is_index, model_stem, path_signature, referenced_names
 from model_viz.render import SIZE, render_png
 from model_viz.fingerprint import model_distances, model_fingerprint
+from model_viz.diskcache import DiskCache, default_cache_dir, finite
+from model_viz.jobs import TerrainJobs
 from model_viz.terrain import model_terrain
 from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, ids_for_paths, mantel_rows, read_benchmarks
@@ -27,6 +29,7 @@ from model_viz.readers import (
     read_tensor,
     read_safetensors,
     safetensors_tensor_count,
+    tensor_headers,
     tensor_names,
 )
 from model_viz.guide import guide_example
@@ -263,7 +266,15 @@ def _load_rows(server, path: Path) -> list[dict]:
         key = (str(path.resolve()), path_signature(path))  # signature taken before reading
         rows = cache.get(key)
         if rows is None:
-            rows = list(reader(path))  # fully computed before any byte is sent
+            def compute():
+                hit = server.disk.get("stats", key)
+                if isinstance(hit, list):
+                    return hit
+                with server.heavy:
+                    r = list(reader(path))  # fully computed before any byte is sent
+                server.disk.put("stats", key, r)
+                return r
+            rows = server.stats_flights.get_or_compute(key, compute)
             cache.put(key, rows)
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
@@ -316,27 +327,48 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
     if path is None:
         return 404, HtmlBody(render_error_page("Unknown model", mid))
     try:
-        rows = _load_rows(handler.server, path)
-    except ApiError as e:
-        return 422, HtmlBody(render_error_page("Cannot read model", e.msg))
+        rows = [{"name": n, "dtype": d, "shape": list(s)} for n, d, s in tensor_headers(path)]
+    except (ValueError, OSError) as exc:
+        return 422, HtmlBody(render_error_page("Cannot read model", f"cannot read model: {exc}"))
     return 200, HtmlBody(render_model(mid, rows))
 
 
 def h_terrain(handler: "Handler", m: re.Match) -> tuple[int, object]:
     path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
-    cache = handler.server.terrain_cache
     try:
-        key = (str(path.resolve()), path_signature(path))
-        t = cache.get_or_compute(key, lambda: model_terrain(path))
+        key = (str(path.resolve()), path_signature(path))  # signature taken before reading
+        t = handler.server.jobs.get(key, path)
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
     return 200, t
 
 
+def h_terrain_status(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+    try:
+        key = (str(path.resolve()), path_signature(path))
+    except (ValueError, OSError):
+        return 200, {"state": "error", "done": 0, "total": 0}
+    return 200, handler.server.jobs.status(key, path)
+
+
+def _fingerprint(server, path: Path) -> dict:
+    key = (str(path.resolve()), path_signature(path))
+    fp = server.fp_cache.get(key)
+    if fp is None:
+        fp = server.disk.get("fingerprint", key)
+        if not isinstance(fp, dict):
+            with server.heavy:
+                fp = model_fingerprint(path)
+            server.disk.put("fingerprint", key, fp)
+        server.fp_cache.put(key, fp)
+    return fp
+
+
 def h_fingerprint(handler: "Handler", m: re.Match) -> tuple[int, object]:
     path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
     try:
-        return 200, model_fingerprint(path)
+        return 200, _fingerprint(handler.server, path)
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
 
@@ -345,7 +377,7 @@ def h_distances(handler: "Handler", m: re.Match) -> tuple[int, object]:
     ids, fps, skipped = [], [], []
     for mid, p in assign_ids(handler.server.models_dir).items():
         try:
-            fps.append(model_fingerprint(p))
+            fps.append(_fingerprint(handler.server, p))
             ids.append(mid)
         except (ValueError, OSError) as exc:
             skipped.append({"id": mid, "error": str(exc) or type(exc).__name__})
@@ -426,14 +458,15 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
             raise _read_error(mid, path, exc) from exc
         if found is None:
             raise ApiError(404, "unknown tensor")
-        png = bytes(render_png(tensor_points(*found), w, h))  # no lock held while rendering
+        with handler.server.heavy:
+            png = bytes(render_png(tensor_points(*found), w, h))
         cache.put(key, png)
     return 200, (b"image/png", png)
 
 
 STATIC_DIR = Path(__file__).parent / "static"
 _JS = b"application/javascript; charset=utf-8"
-STATIC_FILES = {"viewer.js": _JS, "terrain.js": _JS}
+STATIC_FILES = {"viewer.js": _JS, "terrain.js": _JS, "model.js": _JS}
 
 
 def h_static(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -461,23 +494,16 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
     ("GET", re.compile(r"^/api/models/([^/]+)/fingerprint$"), h_fingerprint),
     ("GET", re.compile(r"^/api/models/([^/]+)/terrain$"), h_terrain),
+    ("GET", re.compile(r"^/api/models/([^/]+)/terrain/status$"), h_terrain_status),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
     ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
-    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js)$"), h_static),
+    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js)$"), h_static),
 ]
 
 
-def _finite(obj):
-    """Replace non-finite floats with None so the output is strict JSON."""
-    if isinstance(obj, float):
-        return obj if math.isfinite(obj) else None
-    if isinstance(obj, dict):
-        return {k: _finite(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_finite(v) for v in obj]
-    return obj
+_finite = finite
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -552,21 +578,33 @@ class _Server(ThreadingHTTPServer):
     request_queue_size = 128  # default 5 drops SYNs under bursts, adding ~1s retries
 
 
-def make_server(models_dir: Path, port: int = 0) -> ThreadingHTTPServer:
+def make_server(models_dir: Path, port: int = 0, cache_dir: Path | None = None) -> ThreadingHTTPServer:
     srv = _Server(("127.0.0.1", port), Handler)
     srv.models_dir = Path(models_dir)
     srv.stats_cache = StatsCache()
+    srv.stats_flights = TerrainCache()
+    srv.fp_cache = StatsCache()
     srv.terrain_cache = TerrainCache()
+    srv.disk = DiskCache(cache_dir if cache_dir is not None else default_cache_dir())
+    srv.heavy = threading.BoundedSemaphore(2)  # at most two heavy jobs at once
+    srv.jobs = TerrainJobs(srv.disk, srv.terrain_cache, srv.heavy,
+                        compute=lambda path, progress=None: model_terrain(path, progress=progress))
     srv.render_cache = RenderCache()
     return srv
 
 
-def main(argv=None) -> None:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="model_viz.server")
     ap.add_argument("--models-dir", required=True, type=Path)
     ap.add_argument("--port", type=int, default=8000)
-    args = ap.parse_args(argv)
-    srv = make_server(args.models_dir, args.port)
+    ap.add_argument("--cache-dir", type=Path, default=None,
+                    help="disk cache directory (default $MODEL_VIZ_CACHE or ~/.cache/model-viz)")
+    return ap
+
+
+def main(argv=None) -> None:
+    args = build_parser().parse_args(argv)
+    srv = make_server(args.models_dir, args.port, args.cache_dir)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
