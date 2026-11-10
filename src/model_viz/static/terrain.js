@@ -152,7 +152,8 @@
     var S = Scene(item.c, item.say);
     if (!S) return;
     S.setMesh(item.d.layers.length, item.d.bins, item.d.heights, base, yr);
-    item.say("Median RMS: " + fmt(Math.pow(10, item.med)));
+    var m = "Median RMS: " + fmt(Math.pow(10, item.med));
+    item.say(typeof item.d.note === "string" && item.d.note ? item.d.note + " " + m : m);
   }
   function range(items, base) {
     var lo = Infinity, hi = -Infinity;
