@@ -1059,6 +1059,16 @@ def test_terrain_repeat_cache_hit(terr):
     assert len(calls) == 1
 
 
+def test_terrain_summary_keys(terr):
+    d, url, calls, _ = terr
+    write_st(d / "m.safetensors", [("model.layers.0.mlp.up_proj.weight", np.arange(1, 81, dtype="f4").reshape(8, 10)),
+                                   ("model.layers.1.mlp.up_proj.weight", np.arange(1, 81, dtype="f4").reshape(8, 10))])
+    for _ in range(2):
+        b = json.loads(body(url + "/api/models/m/terrain"))
+        assert set(b["summary"]) == {"median", "roughness", "depth_trend", "ridges", "steps"}
+    assert len(calls) == 1
+
+
 def test_terrain_rewrite_invalidates(terr):
     d, url, calls, _ = terr
     p = d / "m.safetensors"
