@@ -321,6 +321,9 @@ def h_compare(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, HtmlBody(render_compare(ids["a"], ids["b"]))
 
 
+VIEW_SYNC_ELEMENTS = 16_000_000  # larger models never block the page on the terrain
+
+
 def _check_layer(path: str, rows: list[dict]) -> str | None:
     """Return an error message if ?layer= is present and invalid, else None."""
     q = parse_qs(urlsplit(path).query, keep_blank_values=True)
@@ -352,7 +355,32 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
         return 400, HtmlBody(render_error_page("Invalid layer", bad))
     q = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
     layer = int(q["layer"][0]) if "layer" in q else None
-    return 200, HtmlBody(render_model(mid, rows, layer))
+    terrain = None
+    if rows:
+        try:
+            key = (str(path.resolve()), path_signature(path))  # signature taken before reading
+            jobs = handler.server.jobs
+            elems = 0
+            for r in rows:
+                n = 1
+                for d in r["shape"]:
+                    n *= d
+                elems += n
+            if elems <= VIEW_SYNC_ELEMENTS or jobs.status(key, path)["state"] == "ready":
+                terrain = jobs.get(key, path)
+            else:
+                # Big model: keep the page header-only fast; compute in the background.
+                def warm() -> None:
+                    try:
+                        jobs.get(key, path)
+                    except Exception:  # noqa: BLE001 - background warm-up only
+                        pass
+                threading.Thread(target=warm, daemon=True).start()
+                terrain = {"note": "The terrain of this large model is still being computed; "
+                                   "reload this page in a little while for the findings."}
+        except (ValueError, OSError):
+            terrain = None
+    return 200, HtmlBody(render_model(mid, rows, layer, terrain))
 
 
 def h_terrain(handler: "Handler", m: re.Match) -> tuple[int, object]:

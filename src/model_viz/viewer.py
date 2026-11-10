@@ -123,7 +123,66 @@ def _fmt(x: object) -> str:
     return f"{x:.6g}"
 
 
-def render_model(model_id: str, rows: list[dict], layer: int | None = None) -> str:
+def _int(x: object) -> str:
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+        return "?"
+    return str(int(x))
+
+
+def _num(x: object) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def render_findings(terrain: object) -> str:
+    """Plain-text terrain findings, rendered server-side (no JS needed)."""
+    e = html.escape
+    t = terrain if isinstance(terrain, dict) else {}
+    note = t.get("note")
+    note = note if isinstance(note, str) and note else ""
+    s = t.get("summary")
+    head = '<section class="findings">\n<h2>Findings</h2>\n'
+    if not isinstance(s, dict):
+        why = note or "the terrain could not be summarised for this model."
+        return head + f"<p>No findings: {e(why)}</p>\n</section>"
+    items = [f"Level (median height, log10 RMS): {_fmt(s.get('median'))}",
+             f"Roughness: {_fmt(s.get('roughness'))}"]
+    tr = s.get("depth_trend")
+    word = "n/a"
+    if _num(tr):
+        word = "flat" if abs(tr) < 1e-9 else ("rising" if tr > 0 else "falling")
+    items.append(f"Depth trend: {_fmt(tr)} per full depth ({word})")
+    rl = s.get("ridges")
+    ridges = [r for r in rl if isinstance(r, dict)] if isinstance(rl, list) else []
+    if ridges:
+        items.append(f"{_plural(len(ridges), 'ridge')} found.")
+        for r in ridges:
+            ch = r.get("channels")
+            ch = ch if isinstance(ch, (list, tuple)) and len(ch) >= 2 else (None, None)
+            items.append(f"Ridge: channels {_int(ch[0])} to {_int(ch[1])}, height {_fmt(r.get('height'))}")
+    else:
+        items.append("No ridges found.")
+    sl = s.get("steps")
+    steps = [r for r in sl if isinstance(r, dict)] if isinstance(sl, list) else []
+    if steps:
+        items.append(f"{_plural(len(steps), 'step')} found.")
+        for st in steps:
+            j = st.get("jump")
+            d = "up" if _num(j) and j > 0 else "down"
+            items.append(f"Step between layer {_int(st.get('after_layer'))} and layer "
+                         f"{_int(st.get('before_layer'))}: jumps {d} by {_fmt(abs(j) if _num(j) else None)}")
+    else:
+        items.append("No steps found.")
+    out = head + "<ul>\n" + "\n".join(f"<li>{e(i)}</li>" for i in items) + "\n</ul>"
+    if note:
+        out += f'\n<p class="note">{e(note)}</p>'
+    return out + "\n</section>"
+
+
+def render_model(model_id: str, rows: list[dict], layer: int | None = None, terrain: dict | None = None) -> str:
     """Render the page for one model: stats and a rendered image per tensor."""
     e = html.escape
     if layer is not None:
@@ -157,6 +216,8 @@ def render_model(model_id: str, rows: list[dict], layer: int | None = None) -> s
         + "\n<noscript>Enable JavaScript for the terrain; the rest of the page still works.</noscript>\n"
         '<script src="/static/terrain.js" defer></script>\n</section>'
     )
+    if rows:
+        parts.append(render_findings(terrain))
     cols = ("mean", "std", "l2_norm", "zero_fraction", "nonfinite_count")
     head = "".join(f"<th>{c}</th>" for c in ("name", "dtype", "shape") + cols)
     groups: dict[object, list[str]] = {}
