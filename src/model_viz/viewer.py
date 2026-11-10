@@ -17,6 +17,8 @@ _CSS = (
     "td:first-child,th:first-child{text-align:left}"
     "section.tensor img{display:block;margin-top:.75rem;width:384px;max-width:100%;height:auto;"
     "image-rendering:crisp-edges;image-rendering:pixelated}"
+    "canvas.terrain-gl{display:block;max-width:100%;background:#fff;border:1px solid #ddd;border-radius:6px;touch-action:none;cursor:grab}"
+    ".compare{display:flex;gap:1rem;flex-wrap:wrap}"
     "canvas#gl{display:block;max-width:100%;background:#10131a;border-radius:6px;touch-action:none;cursor:grab}"
 )
 
@@ -27,6 +29,34 @@ def _head(title: str) -> str:
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
         f"<title>{html.escape(title)}</title>\n<style>{_CSS}</style>\n</head>\n<body>\n"
     )
+
+
+def _terrain_canvas(model_id: str, canvas_id: str, label: str, group: str = "") -> str:
+    e = html.escape
+    url = "/api/models/" + quote(model_id, safe="") + "/terrain"
+    grp = f' data-group="{e(group, quote=True)}"' if group else ""
+    return (
+        f'<figure><canvas class="terrain-gl" id="{e(canvas_id, quote=True)}" width="720" height="480" '
+        f'data-terrain-url="{e(url, quote=True)}" data-model="{e(model_id, quote=True)}"{grp} '
+        f'aria-label="{e("Terrain of " + label, quote=True)}"></canvas>\n'
+        f'<figcaption>{e(label)} <span class="terrain-status" role="status">Loading terrain...</span></figcaption></figure>'
+    )
+
+
+def render_compare(a_id: str, b_id: str) -> str:
+    e = html.escape
+    body = (
+        f"<h1>Compare {e(a_id)} vs {e(b_id)}</h1>\n"
+        '<p><a href="/view">Back to models</a></p>\n'
+        '<div class="compare">\n'
+        + _terrain_canvas(a_id, "terrain-a", a_id, "cmp") + "\n"
+        + _terrain_canvas(b_id, "terrain-b", b_id, "cmp")
+        + "\n</div>\n<p>Shared absolute height axis: both terrains use the same offset and scale, "
+        "so a model with larger RMS sits higher.</p>\n"
+        '<noscript>Enable JavaScript for the terrains.</noscript>\n'
+        '<script src="/static/terrain.js" defer></script>'
+    )
+    return _page(f"Compare {a_id} vs {b_id} - model-viz", body)
 
 
 def _item(e: dict) -> str:
@@ -45,6 +75,20 @@ def render_index(entries: list[dict]) -> str:
         body = "<ul>\n" + "\n".join(_item(e) for e in entries) + "\n</ul>"
     else:
         body = "<p>No models found.</p>"
+    ok = [e["id"] for e in entries if e.get("error") is None]
+    if len(ok) >= 2:
+        opt = lambda sel: "".join(  # noqa: E731
+            f'<option value="{html.escape(i, quote=True)}"{" selected" if i == sel else ""}>{html.escape(i)}</option>'
+            for i in ok
+        )
+        body += (
+            '\n<h2>Compare</h2>\n<form action="/compare" method="get">\n'
+            f'<label>A <select name="a">{opt(ok[0])}</select></label>\n'
+            f'<label>B <select name="b">{opt(ok[1])}</select></label>\n'
+            '<button type="submit">Compare</button>\n</form>\n'
+            f'<p><a href="/compare?a={quote(ok[0], safe="")}&amp;b={quote(ok[1], safe="")}">'
+            f"Compare {html.escape(ok[0])} and {html.escape(ok[1])}</a></p>"
+        )
     return (
         _head("model-viz")
         + "<h1>model-viz</h1>\n"
@@ -93,13 +137,10 @@ def render_model(model_id: str, rows: list[dict]) -> str:
             '</section>\n<script src="/static/viewer.js" defer></script>'
         )
     parts.append(
-        '<section class="sculpture">\n<h2>Model sculpture</h2>\n'
-        f'<canvas id="sculpture-gl" width="720" height="480" data-model="{e(quote(model_id, safe=""), quote=True)}" '
-        f'data-sculpture-url="{e("/api/models/" + quote(model_id, safe="") + "/sculpture", quote=True)}" '
-        'aria-label="3D sculpture of the whole model"></canvas>\n'
-        '<p id="sculpture-status" role="status">Loading sculpture...</p>\n'
-        "<noscript>Enable JavaScript for the sculpture; the rest of the page still works.</noscript>\n"
-        '</section>\n<script src="/static/sculpture.js" defer></script>'
+        '<section class="terrain">\n<h2>Terrain</h2>\n'
+        + _terrain_canvas(model_id, "terrain", model_id)
+        + "\n<noscript>Enable JavaScript for the terrain; the rest of the page still works.</noscript>\n"
+        '<script src="/static/terrain.js" defer></script>\n</section>'
     )
     for r in rows:
         name = str(r.get("name", ""))

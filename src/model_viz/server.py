@@ -30,7 +30,7 @@ from model_viz.readers import (
     safetensors_tensor_count,
     tensor_names,
 )
-from model_viz.viewer import render_error_page, render_index, render_model
+from model_viz.viewer import render_compare, render_error_page, render_index, render_model
 
 
 def list_models(models_dir: Path) -> list[Path]:
@@ -225,6 +225,17 @@ def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, HtmlBody(render_index(view_entries(handler.server.models_dir)))
 
 
+def h_compare(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    q = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
+    ids = {}
+    for name in ("a", "b"):
+        v = (q.get(name) or [""])[0]
+        if not v or resolve(handler.server.models_dir, v) is None:
+            return 404, HtmlBody(render_error_page("Unknown model", f"{name}={v!r}"))
+        ids[name] = v
+    return 200, HtmlBody(render_compare(ids["a"], ids["b"]))
+
+
 def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
     mid = unquote(m.group(1))
     path = resolve(handler.server.models_dir, mid)
@@ -354,7 +365,7 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 STATIC_DIR = Path(__file__).parent / "static"
 _JS = b"application/javascript; charset=utf-8"
-STATIC_FILES = {"viewer.js": _JS, "sculpture.js": _JS}
+STATIC_FILES = {"viewer.js": _JS, "terrain.js": _JS}
 
 
 def h_static(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -375,6 +386,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
     ("GET", re.compile(r"^/$"), h_root),
     ("GET", re.compile(r"^/view$"), h_view),
+    ("GET", re.compile(r"^/compare$"), h_compare),
     ("GET", re.compile(r"^/view/([^/]+)$"), h_view_model),
     ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
     ("GET", re.compile(r"^/api/models/([^/]+)/fingerprint$"), h_fingerprint),
@@ -384,7 +396,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
     ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
-    ("GET", re.compile(r"^/static/(viewer\.js|sculpture\.js)$"), h_static),
+    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js)$"), h_static),
 ]
 
 
