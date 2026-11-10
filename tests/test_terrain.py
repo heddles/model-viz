@@ -177,7 +177,7 @@ def test_cache(srv, monkeypatch):
     write_st(p, hf())
     calls = []
     orig = srvmod.model_terrain
-    monkeypatch.setattr(srvmod, "model_terrain", lambda x: (calls.append(1), orig(x))[1])
+    monkeypatch.setattr(srvmod, "model_terrain", lambda x, progress=None: (calls.append(1), orig(x, progress=progress))[1])
     get(base + "m/terrain")
     get(base + "m/terrain")
     assert len(calls) == 1

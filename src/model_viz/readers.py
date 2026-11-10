@@ -511,6 +511,13 @@ class Bf16Values:
         bits = np.asarray(self._st.take(idx)).astype(np.uint32) << 16
         return bits.view(np.float32)
 
+    def read_span(self, lo: int, hi: int) -> np.ndarray:
+        """float32 values of elements [lo, hi): one contiguous read."""
+        st = np.asarray(self._st[max(0, lo) : max(0, hi)])
+        if self._dt in _FP8_TABLES:
+            return _FP8_TABLES[self._dt][st].astype(np.float32)
+        return (st.astype(np.uint32) << 16).view(np.float32)
+
     def count_nonfinite(self) -> int:
         bad = 0
         for i in range(0, self.size, STATS_CHUNK):
@@ -596,3 +603,20 @@ def tensor_names(path: str | os.PathLike[str]) -> list[str]:
         if Path(path).suffix == ".gguf":
             return [e[0] for e in _parse_gguf(f, size)[0]]
         return [e[0] for e in _parse_header(f, size)]
+
+
+def tensor_headers(path: str | os.PathLike[str]) -> list[tuple[str, str, tuple[int, ...]]]:
+    """(name, dtype, shape) in file order, from the header only. Raises ValueError/OSError."""
+    if is_index(path):
+        out: list[tuple[str, str, tuple[int, ...]]] = []
+        for shard, names in shard_plan(Path(path)):
+            with shard.open("rb") as f:
+                entries = _parse_header(f, os.fstat(f.fileno()).st_size)
+            _check_allow(entries, names)
+            out.extend((e[0], e[1], tuple(e[2])) for e in entries if e[0] in names)
+        return out
+    with Path(path).open("rb") as f:
+        size = os.fstat(f.fileno()).st_size
+        if Path(path).suffix == ".gguf":
+            return [(e[0], e[1], tuple(e[2])) for e in _parse_gguf(f, size)[0]]
+        return [(e[0], e[1], tuple(e[2])) for e in _parse_header(f, size)]
