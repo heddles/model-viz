@@ -150,3 +150,18 @@ def model_fingerprint_of(seed, tmp=[None]):
     p = pathlib.Path(tempfile.mkdtemp()) / "m.safetensors"
     write_st(p, model(seed))
     return model_fingerprint(p)
+
+
+def test_tie_order_is_deterministic():
+    import copy
+
+    from model_viz.fingerprint import _groups
+
+    def t(name, prof):
+        return {"name": name, "layer": 0, "role": "q",
+                "descriptors": {"rms": 1.0, "kurtosis": 0.0, "profile": prof}}
+
+    x, y = t("a", [1.0]), t("b", [2.0])
+    g1 = _groups({"tensors": [x, y]})
+    g2 = _groups({"tensors": [copy.deepcopy(y), copy.deepcopy(x)]})
+    assert [e["name"] for e in g1[(0, "q")]] == [e["name"] for e in g2[(0, "q")]] == ["a", "b"]

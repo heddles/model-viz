@@ -233,7 +233,7 @@ def _groups(fp: dict) -> dict:
     for t in fp["tensors"]:
         g.setdefault((t["layer"], t["role"]), []).append(t)
     for v in g.values():  # name-independent order, so HF and GGUF naming pair alike
-        v.sort(key=lambda t: (t["descriptors"]["rms"], t["descriptors"]["kurtosis"]))
+        v.sort(key=lambda t: (t["descriptors"]["rms"], t["descriptors"]["kurtosis"], t["name"]))
     return g
 
 
