@@ -13,6 +13,8 @@ from model_viz.readers import read_values
 TERRAIN_VERSION = 1
 MAX_BINS = 64
 FLOOR = 1e-12
+NOTE_NO_HIDDEN = "No terrain: could not determine the hidden size from tensor shapes."
+NOTE_NO_LAYERS = "No terrain: no layers could be derived from tensor names."
 
 
 def terrain_hidden(shapes: list[tuple[str, tuple[int, ...]]]) -> int:
@@ -60,7 +62,8 @@ def model_terrain(path, chunk: int | None = None) -> dict:
     shapes = [(n, tuple(s)) for n, s, _ in read_values(path)]
     hidden = terrain_hidden(shapes)
     if hidden == 0:
-        return {"version": TERRAIN_VERSION, "hidden": 0, "bins": 0, "layers": [], "heights": []}
+        return {"version": TERRAIN_VERSION, "hidden": 0, "bins": 0, "layers": [], "heights": [],
+                "note": NOTE_NO_HIDDEN}
     bins = min(MAX_BINS, hidden)
     edges = bin_edges(hidden, bins)
     sums: dict[int, np.ndarray] = {}
@@ -78,6 +81,9 @@ def model_terrain(path, chunk: int | None = None) -> dict:
         counts[layer] = counts.get(layer, 0) + int(values.size) // hidden
         del values
     layers = sorted(sums)
+    if not layers:
+        return {"version": TERRAIN_VERSION, "hidden": hidden, "bins": bins, "layers": [],
+                "heights": [], "note": NOTE_NO_LAYERS}
     heights = []
     for L in layers:
         s = np.add.reduceat(sums[L], edges[:-1])

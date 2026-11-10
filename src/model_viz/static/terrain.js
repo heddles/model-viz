@@ -134,7 +134,8 @@
       var H = d.heights || [], ok = d.layers && d.layers.length && d.bins && H.length, flat = [];
       if (ok) H.forEach(function (row) { row.forEach(function (v) { flat.push(v); }); });
       if (!ok || !flat.length || flat.some(function (v) { return typeof v !== "number" || !isFinite(v); })) {
-        say("No terrain for this model."); return null;
+        say(!ok && typeof d.note === "string" && d.note ? d.note : "No terrain for this model.");
+        return null;
       }
       return { c: c, say: say, d: d, med: median(flat), flat: flat };
     }).catch(function (e) { say("Could not load terrain (" + e.message + ")."); return null; });

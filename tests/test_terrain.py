@@ -210,3 +210,34 @@ def test_per_layer_embed_ignored(tmp_path):
     assert body["hidden"] == 8
     assert body["layers"] and body["heights"]
     assert np.isfinite(np.array(body["heights"])).all()
+
+
+def test_note_no_layers(tmp_path):
+    p = tmp_path / "m.safetensors"
+    write_st(p, [("w", np.ones((4, 4), dtype=np.float32))])
+    d = T.model_terrain(p)
+    assert d["layers"] == [] and d["heights"] == []
+    assert isinstance(d["note"], str) and "no layers could be derived" in d["note"]
+
+
+def test_note_no_hidden(tmp_path):
+    p = tmp_path / "m.safetensors"
+    write_st(p, [("w", np.ones((4,), dtype=np.float32))])
+    d = T.model_terrain(p)
+    assert d["hidden"] == 0 and d["note"]
+
+
+def test_note_via_api(srv):
+    tmp, base, _ = srv
+    write_st(tmp / "m.safetensors", [("w", np.ones((4, 4), dtype=np.float32))])
+    for _ in range(2):
+        st, d = get(base + "m/terrain")
+        assert st == 200 and d["layers"] == [] and d["note"]
+
+
+def test_no_note_with_layers(tmp_path):
+    p = tmp_path / "m.safetensors"
+    write_st(p, [("blk.0.attn_q.weight", np.ones((4, 4), dtype=np.float32)),
+                 ("token_embd.weight", np.ones((8, 4), dtype=np.float32))])
+    d = T.model_terrain(p)
+    assert d["layers"] == [0] and "note" not in d
