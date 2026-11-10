@@ -282,3 +282,36 @@ def test_channel_sumsq_equals_old_take(tmp_path):
             g = lo // post + np.arange(x.shape[0])
             old += np.bincount(g % shape[axis], weights=(x * x).sum(1), minlength=shape[axis])
         assert np.allclose(new, old)
+
+
+def test_terrain_cell_no_reread(env, monkeypatch):
+    d, url, s, cache = env
+    st, t = jget(url + "/api/models/m/terrain")
+    assert "_cells" not in t
+    st, c = jget(url + "/api/models/m/terrain/cell?layer=0&bin=1")
+    assert st == 200 and set(c) == {"layer", "bin", "channels", "height", "tensors"}
+    assert abs(sum(x["share"] for x in c["tensors"]) - 1) < 1e-9
+    sh = [x["share"] for x in c["tensors"]]
+    assert sh == sorted(sh, reverse=True)
+    monkeypatch.setattr(srvmod, "model_terrain", boom)
+    monkeypatch.setattr(jobsmod, "model_terrain", boom)
+    monkeypatch.setattr("model_viz.readers.read_values", boom)
+    assert jget(url + "/api/models/m/terrain/cell?layer=0&bin=1")[1] == c
+    s2, url2 = start(d, cache)
+    try:
+        assert jget(url2 + "/api/models/m/terrain/cell?layer=0&bin=1")[1] == c
+    finally:
+        stop(s2)
+
+
+@pytest.mark.parametrize("q", ["layer=99&bin=0", "layer=0&bin=64", "layer=0&bin=8", "layer=x&bin=0",
+                               "layer=0&bin=1.5", "layer=0&bin=-1", "layer=0", ""])
+def test_terrain_cell_404(env, q):
+    d, url, s, cache = env
+    assert fetch(url + "/api/models/m/terrain/cell?" + q)[0] == 404
+
+
+def test_terrain_js_references_cell(env):
+    d, url, s, cache = env
+    st, b = fetch(url + "/static/terrain.js")
+    assert st == 200 and b"terrain/cell" in b

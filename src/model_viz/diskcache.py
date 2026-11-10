@@ -16,7 +16,7 @@ from pathlib import Path
 from model_viz.fingerprint import FINGERPRINT_VERSION
 from model_viz.terrain import TERRAIN_VERSION
 
-PAYLOAD_VERSIONS = {"terrain": TERRAIN_VERSION, "stats": 1, "fingerprint": FINGERPRINT_VERSION}
+PAYLOAD_VERSIONS = {"terrain": TERRAIN_VERSION, "terrain_cells": TERRAIN_VERSION, "stats": 1, "fingerprint": FINGERPRINT_VERSION}
 
 
 def default_cache_dir() -> Path:
