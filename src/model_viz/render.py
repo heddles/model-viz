@@ -84,57 +84,79 @@ def _resample(z: np.ndarray, h: int, w: int) -> np.ndarray:
     return top * (1 - fr) + bot * fr
 
 
-def _surface(z: np.ndarray) -> np.ndarray:
+BAND = 256
+
+
+def _surface(z: np.ndarray, ph: int, pw: int) -> np.ndarray:
+    """Shaded height-field of size (ph, pw); computed in row bands to bound peak memory."""
     s = _scale(z)
-    u = _resample(z, PLOT, PLOT)
-    base = _cmap((u / s + 1.0) / 2.0)
-    gy, gx = np.gradient(u / s * RELIEF)
-    n = np.stack([-gx, -gy, np.ones_like(gx)], axis=-1)
-    n /= np.linalg.norm(n, axis=-1, keepdims=True)
-    shade = 0.55 + 0.45 * np.clip(n @ _LIGHT, 0.0, 1.0)
-    return np.clip(np.rint(base * shade[..., None]), 0, CAP).astype(np.uint8)
+    u = _resample(z, ph, pw)
+    out = np.empty((ph, pw, 3), dtype=np.uint8)
+    for r0 in range(0, ph, BAND):
+        r1 = min(r0 + BAND, ph)
+        lo, hi = max(r0 - 1, 0), min(r1 + 1, ph)  # 1-row halo keeps the gradient exact
+        band = u[lo:hi]
+        base = _cmap((band[r0 - lo : r1 - lo] / s + 1.0) / 2.0)
+        if ph < 2 or pw < 2:
+            shade = np.ones(base.shape[:2])
+        else:
+            gy, gx = np.gradient(band / s * RELIEF)
+            gy, gx = gy[r0 - lo : r1 - lo], gx[r0 - lo : r1 - lo]
+            n = np.stack([-gx, -gy, np.ones_like(gx)], axis=-1)
+            n /= np.linalg.norm(n, axis=-1, keepdims=True)
+            shade = 0.55 + 0.45 * np.clip(n @ _LIGHT, 0.0, 1.0)
+        out[r0:r1] = np.clip(np.rint(base * shade[..., None]), 0, CAP).astype(np.uint8)
+    return out
 
 
-def _ribbon(img: np.ndarray, v: np.ndarray) -> None:
-    idx = np.minimum((np.arange(PLOT) * len(v)) // PLOT, len(v) - 1)
+def _ribbon(img: np.ndarray, v: np.ndarray, m: int, pw: int, ph: int) -> None:
+    height = img.shape[0]
+    idx = np.minimum((np.arange(pw) * len(v)) // pw, len(v) - 1)
     t = v[idx] / _scale(v)
-    c = SIZE // 2 - np.rint(t * (PLOT // 2 - 16)).astype(np.int64)
-    rows = np.arange(SIZE)[:, None]
+    c = height // 2 - np.rint(t * max(ph // 2 - 16, 0)).astype(np.int64)
+    rows = np.arange(height)[:, None]
     lo = c[None, :] - 8
     mask = (rows >= lo) & (rows < c[None, :] + 8)
     ramp = 1.0 - 0.3 * np.clip((rows - lo) / 15.0, 0.0, 1.0)
     col = _cmap((t + 1.0) / 2.0)[None, :, :] * ramp[..., None]
     col = np.clip(np.rint(col), 0, CAP).astype(np.uint8)
-    region = img[:, MARGIN : MARGIN + PLOT]
+    region = img[:, m : m + pw]
     region[mask] = col[mask]
 
 
-def _scatter(img: np.ndarray, p: np.ndarray) -> None:
-    px = np.rint(p[:, 0] * (PLOT - 1)).astype(np.int64) + MARGIN
-    py = np.rint(p[:, 1] * (PLOT - 1)).astype(np.int64) + MARGIN
+def _scatter(img: np.ndarray, p: np.ndarray, m: int, pw: int, ph: int) -> None:
+    height, width = img.shape[:2]
+    px = np.rint(p[:, 0] * (ph - 1)).astype(np.int64) + m
+    py = np.rint(p[:, 1] * (pw - 1)).astype(np.int64) + m
     s = _scale(p[:, 2])
     col = np.clip(np.rint(_cmap((p[:, 2] / s + 1.0) / 2.0)), 0, CAP).astype(np.uint8)
     for dx, dy in product((-1, 0, 1), (-1, 0, 1)):
-        img[np.clip(px + dx, 0, SIZE - 1), np.clip(py + dy, 0, SIZE - 1)] = col
+        img[np.clip(px + dx, 0, height - 1), np.clip(py + dy, 0, width - 1)] = col
 
 
-def render_png(points: list[list[float]]) -> bytes:
-    """Rasterize [x, y, z] points (x,y in [0,1], z in [-1,1]) to a 256x256 RGB PNG.
+def render_png(points: list[list[float]], width: int = SIZE, height: int = SIZE) -> bytes:
+    """Rasterize [x, y, z] points (x,y in [0,1], z in [-1,1]) to a width x height RGB PNG.
 
-    Grid-like points become a filled, shaded height-field; 1-D data a shaded ribbon.
-    Output is byte-deterministic.
+    Defaults to 256x256. Grid-like points become a filled, shaded height-field; 1-D data a
+    shaded ribbon. Output is byte-deterministic for a given size.
     """
-    img = np.empty((SIZE, SIZE, 3), dtype=np.uint8)
+    width, height = int(width), int(height)
+    if width < 1 or height < 1:
+        raise ValueError("width and height must be >= 1")
+    m = min(MARGIN, (min(width, height) - 1) // 4)
+    pw, ph = width - 2 * m, height - 2 * m
+    img = np.empty((height, width, 3), dtype=np.uint8)
     img[:, :] = BACKGROUND
     p = _points(points)
     z = _grid(p)
     if z is None:
         if len(p):
-            _scatter(img, p)
+            _scatter(img, p, m, pw, ph)
     elif z.shape[0] == 1 or z.shape[1] == 1:
-        _ribbon(img, z.reshape(-1))
+        _ribbon(img, z.reshape(-1), m, pw, ph)
     else:
-        img[MARGIN : MARGIN + PLOT, MARGIN : MARGIN + PLOT] = _surface(z)
-    raw = np.concatenate([np.zeros((SIZE, 1), np.uint8), img.reshape(SIZE, SIZE * 3)], axis=1).tobytes()
-    ihdr = struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2, 0, 0, 0)
-    return _SIG + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, 9)) + _chunk(b"IEND", b"")
+        img[m : m + ph, m : m + pw] = _surface(z, ph, pw)
+    raw = np.concatenate([np.zeros((height, 1), np.uint8), img.reshape(height, width * 3)], axis=1).tobytes()
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    level = 9 if width * height <= SIZE * SIZE else 6
+    return _SIG + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw, level)) + _chunk(b"IEND", b"")

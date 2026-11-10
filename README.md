@@ -29,7 +29,7 @@ Python 3.11+. See `AGENTS.md` for conventions.
 - Unknown `tensor` -> `404` with JSON `{"error": "unknown tensor"}`.
 - Unknown model -> `404`; unreadable model file -> `422`.
 - Optional `width`/`height`: plain decimal integers 1..4096 (`MAX_RENDER_DIM`). Non-integer, empty, zero, negative or `+`/whitespace values, or values over 4096 -> `400` JSON `{"error": "width must be an integer from 1 to 4096"}`, checked before any tensor is read or rendered.
-- Valid values are accepted but currently have no effect: the PNG is always 256x256. Other unknown parameters are ignored.
+- `width`/`height` set the PNG pixel size (1..4096 each); a missing one defaults to 256, so with neither the PNG is 256x256. The same request gives the same bytes. Other unknown parameters are ignored.
 
 ## Model ids
 
