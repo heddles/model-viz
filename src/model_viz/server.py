@@ -353,6 +353,8 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
     bad = _check_layer(handler.path, rows)
     if bad is not None:
         return 400, HtmlBody(render_error_page("Invalid layer", bad))
+    q = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
+    layer = int(q["layer"][0]) if "layer" in q else None
     terrain = None
     if rows:
         try:
@@ -378,7 +380,7 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
                                    "reload this page in a little while for the findings."}
         except (ValueError, OSError):
             terrain = None
-    return 200, HtmlBody(render_model(mid, rows, terrain))
+    return 200, HtmlBody(render_model(mid, rows, layer, terrain))
 
 
 def h_terrain(handler: "Handler", m: re.Match) -> tuple[int, object]:

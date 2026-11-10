@@ -182,10 +182,18 @@ def render_findings(terrain: object) -> str:
     return out + "\n</section>"
 
 
-def render_model(model_id: str, rows: list[dict], terrain: dict | None = None) -> str:
+def render_model(model_id: str, rows: list[dict], layer: int | None = None, terrain: dict | None = None) -> str:
     """Render the page for one model: stats and a rendered image per tensor."""
     e = html.escape
-    parts = [f"<h1>{e(model_id)}</h1>", '<p><a href="/view">Back to models</a></p>']
+    if layer is not None:
+        rows = [r for r in rows if classify(str(r.get("name", "")))[0] == layer]
+        parts = [
+            f"<h1>{e(model_id)} \u2013 Layer {int(layer)}</h1>",
+            f'<p><a href="/view/{quote(model_id, safe="")}">All layers</a></p>',
+            '<p><a href="/view">Back to models</a></p>',
+        ]
+    else:
+        parts = [f"<h1>{e(model_id)}</h1>", '<p><a href="/view">Back to models</a></p>']
     if not rows:
         parts.append("<p>No tensors.</p>")
     if rows:

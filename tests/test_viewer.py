@@ -284,6 +284,17 @@ def test_static_scripts_progress_hooks(base):  # noqa: F811
     assert st == 200 and "data-src" in js and "/tensors" in js and "toggle" in js
 
 
+def test_layer_filter():
+    from model_viz.viewer import render_model
+    rows = [{"name": f"model.layers.{i}.w", "dtype": "F32", "shape": [2]} for i in (0, 1)]
+    rows.append({"name": "embed.weight", "dtype": "F32", "shape": [2]})
+    h = render_model("a b", rows, 1)
+    assert "model.layers.1." in h and "model.layers.0." not in h and "embed.weight" not in h
+    assert "Layer 1" in h and 'href="/view/a%20b"' in h
+    assert render_model("a b", rows) == render_model("a b", rows, None)
+    assert "model.layers.0." in render_model("a b", rows)
+
+
 def _hf64(layers=5, ridge=False, step_from=None):
     import numpy as np
     r = np.random.default_rng(0)
