@@ -156,6 +156,10 @@ def test_scale_and_zero(tmp_path):
     h1 = np.array(T.model_terrain(tmp_path / "a.safetensors")["heights"])
     h10 = np.array(T.model_terrain(tmp_path / "b.safetensors")["heights"])
     np.testing.assert_allclose(h10 - h1, 1.0, atol=1e-9)
+    s1 = T.model_terrain(tmp_path / "a.safetensors")["summary"]
+    s10 = T.model_terrain(tmp_path / "b.safetensors")["summary"]
+    assert s10["median"] - s1["median"] == pytest.approx(1.0, abs=1e-9)
+    assert s10["roughness"] == pytest.approx(s1["roughness"], abs=1e-6)
     write_st(tmp_path / "z.safetensors", hf(scale=0))
     assert np.all(np.array(T.model_terrain(tmp_path / "z.safetensors")["heights"]) == -12.0)
 
