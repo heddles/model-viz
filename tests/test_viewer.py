@@ -237,6 +237,7 @@ def test_terrain_js(base):  # noqa: F811
     assert st == 200 and h["Content-Type"].startswith("application/javascript")
     assert "pointerdown" in js and "wheel" in js and "webgl" in js and "sculpture" not in js
     assert get(base + "/static/sculpture.js")[0] == 404
+    assert "d.note" in js and "No terrain for this model." in js
 
 
 def test_view_links_resolve(tmp_path):
