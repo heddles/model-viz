@@ -954,3 +954,129 @@ def test_render_missing_tensor_param(base):
         data = json.loads(e.read())
     assert data["error"] == "missing tensor parameter"
     assert {"a", "b"} <= set(data["tensors"])
+
+
+# ---- terrain cache (single-flight) ----
+from model_viz.server import TerrainCache
+
+
+@pytest.fixture
+def terr(tmp_path, monkeypatch):
+    d = tmp_path / "t"
+    d.mkdir()
+    calls = []
+    delay = [0.0]
+    lock = threading.Lock()
+    real = srvmod.model_terrain
+
+    def counting(p):
+        with lock:
+            calls.append(p)
+        time.sleep(delay[0])
+        return real(p)
+
+    monkeypatch.setattr(srvmod, "model_terrain", counting)
+    srv = make_server(d, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield d, f"http://127.0.0.1:{srv.server_address[1]}", calls, delay
+    srv.shutdown()
+    srv.server_close()
+
+
+def _fire(url, n=30):
+    out, bar = [], threading.Barrier(n)
+
+    def run():
+        bar.wait()
+        try:
+            out.append((200, body(url)))
+        except urllib.error.HTTPError as e:
+            out.append((e.code, b""))
+
+    ts = [threading.Thread(target=run) for _ in range(n)]
+    t0 = time.perf_counter()
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(20)
+    return out, time.perf_counter() - t0
+
+
+def _w8(p, v=0.0):
+    write_st(p, [("w", np.arange(64, dtype="f4").reshape(8, 8) + v)])
+
+
+def test_terrain_single_flight(terr):
+    d, url, calls, delay = terr
+    _w8(d / "m.safetensors")
+    delay[0] = 0.3
+    out, _ = _fire(url + "/api/models/m/terrain")
+    assert len(out) == 30 and {s for s, _ in out} == {200}
+    assert len({b for _, b in out}) == 1 and len(calls) == 1
+
+
+def test_terrain_30_parallel_fast(terr):
+    d, url, calls, delay = terr
+    _w8(d / "m.safetensors")
+    out, dt = _fire(url + "/api/models/m/terrain")
+    assert dt < 1.0 and {s for s, _ in out} == {200} and len({b for _, b in out}) == 1
+
+
+def test_terrain_repeat_cache_hit(terr):
+    d, url, calls, _ = terr
+    _w8(d / "m.safetensors")
+    assert body(url + "/api/models/m/terrain") == body(url + "/api/models/m/terrain")
+    assert len(calls) == 1
+
+
+def test_terrain_rewrite_invalidates(terr):
+    d, url, calls, _ = terr
+    p = d / "m.safetensors"
+    _w8(p)
+    b1 = body(url + "/api/models/m/terrain")
+    write_st(p, [("w", np.arange(80, dtype="f4").reshape(8, 10))])
+    b2 = body(url + "/api/models/m/terrain")
+    assert b1 != b2 and len(calls) == 2
+
+
+def test_terrain_cache_bounded():
+    c = TerrainCache(maxsize=2)
+    for i in range(5):
+        assert c.get_or_compute((f"p{i}", i), lambda i=i: {"i": i}) == {"i": i}
+    assert len(c) <= 2 and c._flights == {}
+
+
+def test_terrain_cache_error_propagates():
+    c = TerrainCache()
+    gate, started, res = threading.Event(), threading.Event(), []
+
+    def bad():
+        started.set()
+        gate.wait(5)
+        raise ValueError("boom")
+
+    def run():
+        try:
+            c.get_or_compute(("k", 1), bad)
+        except ValueError:
+            res.append("err")
+
+    ts = [threading.Thread(target=run) for _ in range(6)]
+    ts[0].start()
+    started.wait(5)
+    for t in ts[1:]:
+        t.start()
+    time.sleep(0.2)
+    gate.set()
+    for t in ts:
+        t.join(5)
+    assert not any(t.is_alive() for t in ts) and len(res) == 6
+    assert c._flights == {}
+    assert c.get_or_compute(("k", 1), lambda: {"ok": 1}) == {"ok": 1}
+
+
+def test_terrain_corrupt_422(terr):
+    d, url, _, _ = terr
+    (d / "bad.safetensors").write_bytes(struct.pack("<Q", 1 << 60) + b"{}")
+    out, _ = _fire(url + "/api/models/bad/terrain", 10)
+    assert {s for s, _ in out} == {422}
