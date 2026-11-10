@@ -3,6 +3,47 @@
   // E: world units per decade of RMS. ONE constant, never fitted per model.
   // Changing E is a needs-human call.
   var E = 0.25;
+
+  function loadDiff() {
+    var sec = document.getElementById("terrain-diff");
+    if (!sec) return;
+    var st = sec.querySelector(".diff-status"), map = sec.querySelector(".diff-map");
+    var sum = sec.querySelector(".diff-summary"), top = sec.querySelector(".diff-top");
+    fetch(sec.getAttribute("data-diff-url")).then(function (r) {
+      if (!r.ok) { st.textContent = "Could not load difference (HTTP " + r.status + ")."; return null; }
+      return r.json();
+    }).then(function (d) {
+      if (!d) return;
+      if (!d.comparable) { st.textContent = "Not comparable: " + d.reason; return; }
+      var m = d.max_abs || 1e-9;
+      // diverging two-hue scale: blue (b lower) - neutral - orange (b higher)
+      function divergeColor(v, mx) {
+        var t = Math.max(-1, Math.min(1, v / mx)), k = Math.abs(t);
+        var end = t < 0 ? [33, 102, 172] : [214, 96, 30], mid = [245, 245, 245];
+        return "rgb(" + [0, 1, 2].map(function (i) { return Math.round(mid[i] + (end[i] - mid[i]) * k); }).join(",") + ")";
+      }
+      var L = d.layers.length, B = d.bins, W = 720, cw = W / B, ch = Math.max(4, Math.min(40, 360 / L));
+      var c = document.createElement("canvas");
+      c.width = W; c.height = Math.round(ch * L);
+      c.setAttribute("aria-label", "Difference map, layers by bins, blue: b lower than a, orange: b higher");
+      var g = c.getContext("2d"), i, j;
+      for (i = 0; i < L; i++) for (j = 0; j < B; j++) {
+        g.fillStyle = divergeColor(d.diff[i][j], m);
+        g.fillRect(Math.floor(j * cw), Math.floor(i * ch), Math.ceil(cw), Math.ceil(ch));
+      }
+      map.appendChild(c);
+      st.textContent = "blue: b lower than a, orange: b higher, \u00b1" + fmt(m);
+      sum.textContent = "Mean |diff| " + fmt(d.mean_abs) + ", max |diff| " + fmt(d.max_abs) +
+        " (log10 RMS, b minus a)";
+      d.top.forEach(function (t) {
+        var li = document.createElement("li");
+        li.textContent = "layer " + t.layer + ", channels " + t.channels[0] + "\u2013" + t.channels[1] +
+          ": " + (t.diff >= 0 ? "+" : "") + fmt(t.diff);
+        top.appendChild(li);
+      });
+    }).catch(function () { st.textContent = "Could not load difference."; });
+  }
+  loadDiff();
   var canvases = Array.prototype.slice.call(document.querySelectorAll("canvas.terrain-gl"));
   if (!canvases.length) return;
 

@@ -20,7 +20,7 @@ from model_viz.render import SIZE, render_png
 from model_viz.fingerprint import classify, model_distances, model_fingerprint
 from model_viz.diskcache import DiskCache, default_cache_dir, finite
 from model_viz.jobs import TerrainJobs
-from model_viz.terrain import model_terrain
+from model_viz.terrain import model_terrain, terrain_diff
 from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, ids_for_paths, mantel_rows, read_benchmarks
 from model_viz.readers import (
@@ -385,12 +385,28 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 def h_terrain(handler: "Handler", m: re.Match) -> tuple[int, object]:
     path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+    return 200, _terrain(handler.server, path)
+
+
+def _terrain(server, path: Path) -> dict:
     try:
         key = (str(path.resolve()), path_signature(path))  # signature taken before reading
-        t = handler.server.jobs.get(key, path)
+        return server.jobs.get(key, path)
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
-    return 200, t
+
+
+def h_terrain_diff(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    q = parse_qs(urlsplit(handler.path).query)
+    ids = []
+    for k in ("a", "b"):
+        v = q.get(k, [""])[0]
+        if not v:
+            raise ApiError(400, f"missing query parameter: {k}")
+        ids.append(v)
+    paths = [resolve_or_404(handler.server.models_dir, i) for i in ids]
+    ta, tb = (_terrain(handler.server, p) for p in paths)
+    return 200, {"a": ids[0], "b": ids[1], **terrain_diff(ta, tb)}
 
 
 def h_terrain_status(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -549,6 +565,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
     ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
+    ("GET", re.compile(r"^/api/analysis/terrain-diff$"), h_terrain_diff),
     ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js)$"), h_static),
 ]
 
