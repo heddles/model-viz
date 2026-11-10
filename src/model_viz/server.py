@@ -80,6 +80,23 @@ class ApiError(Exception):
 
 
 RENDER_LIST_LIMIT = 50
+MAX_RENDER_DIM = 4096
+_DIM_RE = re.compile(r"[0-9]+", re.ASCII)
+
+
+def _render_dim(query: dict[str, list[str]], key: str) -> int | None:
+    """None when absent; else int in 1..MAX_RENDER_DIM or ApiError(400)."""
+    vals = query.get(key)
+    if not vals:
+        return None
+    v = vals[0]
+    err = ApiError(400, f"{key} must be an integer from 1 to {MAX_RENDER_DIM}")
+    if not _DIM_RE.fullmatch(v) or len(v) > 9:
+        raise err
+    n = int(v)
+    if n < 1 or n > MAX_RENDER_DIM:
+        raise err
+    return n
 
 
 def _entry(mid: str, p: Path) -> dict:
@@ -379,6 +396,9 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
         if len(names) > RENDER_LIST_LIMIT:
             extra["truncated"] = True
         raise ApiError(400, "missing tensor parameter", extra)
+    dims = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
+    _render_dim(dims, "width")  # validated only; output is fixed-size
+    _render_dim(dims, "height")
     cache = handler.server.render_cache
     try:
         key = (str(path.resolve()), path_signature(path), name)  # signature taken before reading

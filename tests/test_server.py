@@ -1080,3 +1080,62 @@ def test_terrain_corrupt_422(terr):
     (d / "bad.safetensors").write_bytes(struct.pack("<Q", 1 << 60) + b"{}")
     out, _ = _fire(url + "/api/models/bad/terrain", 10)
     assert {s for s, _ in out} == {422}
+
+
+# ---- render.png width/height validation ----
+def _ihdr(data):
+    return struct.unpack(">II", data[16:24])
+
+
+@pytest.fixture
+def rdim(tmp_path):
+    d = tmp_path / "rd"
+    d.mkdir()
+    write_st(d / "m.safetensors", [("w", W)])
+    srv = make_server(d, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}/api/models/m/render.png"
+    srv.shutdown()
+    srv.server_close()
+
+
+def test_render_dim_constant_and_readme():
+    assert srvmod.MAX_RENDER_DIM == 4096
+    from pathlib import Path
+
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    sec = readme.split("### Render endpoint")[1].split("\n## ")[0]
+    assert "4096" in sec and "256x256" in sec
+
+
+@pytest.mark.parametrize("q", ["width=99999999&height=99999999", "width=4097", "height=4097", "width=" + "9" * 50])
+def test_render_dim_over_limit(rdim, q):
+    st, b, _ = req(rdim + "?tensor=w&" + q)
+    assert st == 400 and "4096" in b["error"]
+
+
+@pytest.mark.parametrize("param", ["width", "height"])
+@pytest.mark.parametrize("val", ["abc", "1.5", "", "0", "-1", "+5", "%205", "%D9%A3"])
+def test_render_dim_invalid(rdim, param, val):
+    st, b, _ = req(f"{rdim}?tensor=w&{param}={val}")
+    assert st == 400 and "4096" in b["error"] and param in b["error"]
+
+
+@pytest.mark.parametrize("q", ["", "&width=256&height=256", "&width=4096&height=4096", "&width=1"])
+def test_render_dim_valid(rdim, q):
+    st, data, h = raw(rdim + "?tensor=w" + q)
+    assert st == 200 and h.get_content_type() == "image/png"
+    w, ht = _ihdr(data)
+    assert 256 <= w <= 4096 and 256 <= ht <= 4096
+
+
+def test_render_dim_validated_first(rdim, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("ran before validation")
+
+    monkeypatch.setattr(srvmod, "read_tensor", boom)
+    monkeypatch.setattr(srvmod, "render_png", boom)
+    st, b, _ = req(rdim + "?tensor=w&width=99999999")
+    assert st == 400 and "4096" in b["error"]
+    st, b, _ = req(rdim + "?width=99999999")
+    assert st == 400 and b["error"] == "missing tensor parameter"
