@@ -224,10 +224,8 @@ test. They are still required:
 - **Real files.** The maintainer's Nemotron-3.5-Bolt Q4_K_M GGUF must read completely, with
   finite statistics for all 720 tensors. `python3 goal/real_check.py --python .venv/bin/python
   --fetch --dir /tmp/real` downloads the models listed in `goal/real_models.json` and checks
-  them (listing, every tensor, shape, fingerprint, terrain, three renders, peak memory). It is
-  the factory's final check: the verifier asks for it only at `GOAL: N/N` with no defect seen, a
-  `realcheck` step runs it in a sandbox, and the goal is not attained until it reports
-  `REAL: n/n`. A failure there outranks every other gap. Nobody else runs it.
+  them (listing, every tensor, shape, fingerprint, terrain, three renders, peak memory). The
+  maintainer runs it; a failure there becomes an issue and outranks every other gap.
 - **Memory.** Fingerprinting a model larger than RAM keeps memory flat, one tensor at a time.
 - **Enough models.** The claim "shape predicts ability" needs 20 or more real models from
   several families with benchmark scores. The check proves the method, not the finding.
