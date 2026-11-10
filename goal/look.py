@@ -45,14 +45,14 @@ def launch_args() -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--path", action="append", help="URL path to capture (repeatable); default /view and /view/s1")
+    ap.add_argument("--path", action="append", help="URL path to capture (repeatable); default /view, /view/s1, /view/fam_a, /view/feat (a ridge and a step), /compare and /guide")
     ap.add_argument("--out", default="/tmp/look")
     ap.add_argument("--models-dir", help="serve this directory instead of the synthetic models")
     ap.add_argument("--python", default=sys.executable, help="interpreter that can import model_viz, for the server")
     ap.add_argument("--size", default="1280x900", help="viewport WxH")
     ap.add_argument("--wait-ms", type=int, default=2000, help="extra settle time for WebGL")
     args = ap.parse_args()
-    paths = args.path or (["/view"] if args.models_dir else ["/view", "/view/s1", "/view/fam_a", "/compare?a=fam_a&b=fam_b"])
+    paths = args.path or (["/view"] if args.models_dir else ["/view", "/view/s1", "/view/fam_a", "/view/feat", "/compare?a=fam_a&b=fam_b", "/guide"])
     width, height = (int(v) for v in args.size.split("x"))
     try:
         from playwright.sync_api import sync_playwright
@@ -68,6 +68,7 @@ def main() -> int:
         models = Path(args.models_dir) if args.models_dir else Path(tmp)
         if not args.models_dir:
             goal_check.make_models(models)
+            os.environ.setdefault("MODEL_VIZ_CACHE", str(Path(tmp) / "cache"))  # synthetic: keep ~/.cache clean
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]

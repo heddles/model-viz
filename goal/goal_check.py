@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -35,6 +36,7 @@ import synth
 STDS = {"m1": 0.02, "m2": 0.04, "m3": 0.06, "m4": 0.08, "m5": 0.10}
 LAYERS = {"layer0.weight": (8, 8), "layer1.weight": (4, 8)}
 GALLERY: Path | None = None
+PYTHON = sys.executable  # set from --python; G24 starts its own servers
 FIX: dict = {}  # expectations computed while the fixture files are written
 N_CORR = 12
 # One model with tensors that have known structure, to test that the picture shows it.
@@ -137,6 +139,8 @@ def make_extra_models(d: Path) -> dict:
     synth.write_family_gguf(d / "fam_a_q4.gguf", a, "Q4_0")
     synth.write_family_safetensors(d / "fam_a10.safetensors", synth.scaled(a, 10.0))
     synth.write_family_safetensors(d / "fam_b.safetensors", synth.family_weights(777))
+    # G25: a model with one known ridge and one known step.
+    synth.write_family_safetensors(d / "feat.safetensors", feature_weights())
     # G22-G23: N_CORR models. bench_k follows the tail weight (kurtosis); bench_size follows
     # log10(parameter count), and the models' std also falls with it, so std and bench_size
     # correlate strongly without std explaining anything once size is controlled for.
@@ -165,9 +169,9 @@ class Fail(Exception):
     pass
 
 
-def get(base: str, path: str, ok: tuple[int, ...] = (200,), raw: bool = False):
+def get(base: str, path: str, ok: tuple[int, ...] = (200,), raw: bool = False, timeout: float = 15):
     try:
-        with urllib.request.urlopen(base + path, timeout=15) as r:
+        with urllib.request.urlopen(base + path, timeout=timeout) as r:
             body, status, ctype = r.read(), r.status, r.headers.get("Content-Type", "")
     except urllib.error.HTTPError as e:
         body, status, ctype = e.read(), e.code, e.headers.get("Content-Type", "")
@@ -617,6 +621,271 @@ def g21(base, w):
     need("/terrain" in cmp_page and "<canvas" in cmp_page, "/compare?a=..&b=.. does not show two terrains")
 
 
+# ---------------------------------------------------------------- G24: speed on a big model
+BIG_HIDDEN, BIG_LAYERS = 2048, 24
+BIG_ROLES = (("attn_q", (1, 1)), ("attn_output", (1, 1)), ("ffn_up", (4, 1)), ("ffn_down", (1, 4)))
+
+
+def write_big_gguf(path: Path) -> list[tuple[str, int, int]]:
+    """A ~1 GB Q8_0 GGUF whose weights are all zero blocks, written as a sparse file: cheap to
+    make, but reading every weight takes seconds. Returns (name, data offset, bytes) per tensor."""
+    h = BIG_HIDDEN
+    tensors = [(f"blk.{L}.{role}.weight", (a * h, b * h)) for L in range(BIG_LAYERS) for role, (a, b) in BIG_ROLES]
+    tensors.append(("token_embd.weight", (2 * h, h)))
+    infos, layout, offset = b"", [], 0
+    for name, shape in tensors:
+        size = synth.numel(shape) // 32 * 34
+        infos += synth._gstr(name) + struct.pack("<I", 2) + b"".join(struct.pack("<Q", d) for d in reversed(shape))
+        infos += struct.pack("<IQ", synth.GGML_TYPES["Q8_0"], offset)
+        layout.append((name, offset, size))
+        offset += size + (-size % 32)
+    head = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 1) + synth._gstr("general.architecture") + struct.pack("<I", 8) + synth._gstr("llama")
+    head += infos
+    head += b"\0" * (-len(head) % 32)
+    with path.open("wb") as f:
+        f.write(head)
+        f.truncate(len(head) + offset)
+    return [(n, len(head) + o, s) for n, o, s in layout]
+
+
+def start_server(python: str, models: Path, cache: Path, log_path: Path):
+    """Start model_viz.server on a free port; returns (process, base URL, log file) once it answers."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    log = open(log_path, "a")
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", "MODEL_VIZ_CACHE": str(cache)}
+    proc = subprocess.Popen([python, "-m", "model_viz.server", "--models-dir", str(models), "--port", str(port)],
+                            stdout=log, stderr=subprocess.STDOUT, env=env)
+    base = f"http://127.0.0.1:{port}"
+    for _ in range(60):
+        if proc.poll() is not None:
+            break
+        try:
+            urllib.request.urlopen(base + "/api/models", timeout=2).read()
+            return proc, base, log
+        except Exception:  # noqa: BLE001
+            time.sleep(0.5)
+    stop_server(proc, log)
+    return None, base, None
+
+
+def stop_server(proc, log) -> None:
+    proc.terminate()
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    if log:
+        log.close()
+
+
+def timed(base: str, path: str, timeout: float = 600, raw: bool = False):
+    t = time.monotonic()
+    out = get(base, path, raw=raw, timeout=timeout)
+    return out, time.monotonic() - t
+
+
+def g24(base, w):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        models, cache = d / "models", d / "cache"
+        models.mkdir()
+        layout_a = write_big_gguf(models / "big_a.gguf")
+        write_big_gguf(models / "big_b.gguf")
+        proc, b1, log = start_server(PYTHON, models, cache, d / "server.log")
+        need(proc is not None, "the server did not start on the big models")
+        try:
+            (_, ctype, body), t_page = timed(b1, "/view/big_a", raw=True)
+            need("blk.23.ffn_down.weight" in body.decode("utf-8", "replace"), "/view/big_a does not list the model's tensors")
+            _, t_stats = timed(b1, "/api/models/big_b/tensors")
+            need(t_page < 1.5 and (t_stats < 1.5 or t_page <= 0.25 * t_stats),
+                 f"/view/<id> took {t_page:.1f}s on a 1 GB model (its statistics take {t_stats:.1f}s): the page must answer "
+                 "from the header and load statistics, renders and the terrain afterwards")
+            st = get(b1, "/api/models/big_a/terrain/status")
+            need(isinstance(st, dict) and st.get("state") in ("missing", "computing", "ready"),
+                 f"/terrain/status before any request: {st!r}; expected state missing, computing or ready")
+            box: dict = {}
+
+            def fetch():
+                try:
+                    box["t"], box["secs"] = timed(b1, "/api/models/big_a/terrain")
+                except Fail as e:
+                    box["err"] = str(e)
+
+            th = threading.Thread(target=fetch)
+            th.start()
+            samples = []
+            while th.is_alive():
+                samples.append(get(b1, "/api/models/big_a/terrain/status"))
+                th.join(0.05)
+            need("err" not in box, f"terrain of the 1 GB model: {box.get('err')}")
+            final = get(b1, "/api/models/big_a/terrain/status")
+            need(final.get("state") == "ready" and isinstance(final.get("total"), int) and final["total"] > 0
+                 and final.get("done") == final["total"], f"/terrain/status after the terrain was served: {final!r}")
+            for s in samples:
+                need(isinstance(s.get("done"), int) and isinstance(s.get("total"), int) and 0 <= s["done"] <= s["total"],
+                     f"/terrain/status sample {s!r}: need 0 <= done <= total")
+            dones = [s["done"] for s in samples if s.get("state") == "computing"]
+            need(dones == sorted(dones), f"/terrain/status went backwards: {dones}")
+            if box["secs"] > 1.5:
+                need(any(s.get("state") == "computing" and s["done"] < s["total"] for s in samples),
+                     f"the terrain took {box['secs']:.1f}s but /terrain/status never reported it computing with done < total")
+            cold_t, cold_secs = box["t"], box["secs"]
+        finally:
+            stop_server(proc, log)
+        proc, b2, log = start_server(PYTHON, models, cache, d / "server.log")
+        need(proc is not None, "the server did not restart on the same cache directory")
+        try:
+            warm_t, warm_secs = timed(b2, "/api/models/big_a/terrain")
+            need(warm_t.get("heights") == cold_t.get("heights"), "after a restart the cached terrain differs from the computed one")
+            need(warm_secs < 1.0 and (cold_secs < 1.0 or warm_secs <= 0.2 * cold_secs),
+                 f"after a restart the terrain took {warm_secs:.2f}s (cold {cold_secs:.1f}s): cache it on disk in $MODEL_VIZ_CACHE")
+        finally:
+            stop_server(proc, log)
+        name, off, size = layout_a[0]
+        rng = random.Random(99)
+        blocks = synth.enc_q8_0([rng.gauss(0, 0.05) for _ in range(32 * 4096)])
+        with (models / "big_a.gguf").open("r+b") as f:
+            f.seek(off)
+            f.write(blocks[:size])
+        later = time.time() + 2
+        os.utime(models / "big_a.gguf", (later, later))
+        proc, b3, log = start_server(PYTHON, models, cache, d / "server.log")
+        need(proc is not None, "the server did not start after the model file changed")
+        try:
+            new_t = get(b3, "/api/models/big_a/terrain", timeout=600)
+            need(new_t.get("heights") != cold_t.get("heights"),
+                 f"big_a.gguf changed ({name} rewritten) but the server served the stale cached terrain")
+        finally:
+            stop_server(proc, log)
+
+
+# ---------------------------------------------------------------- G25: terrain summary
+def median(xs: list[float]) -> float:
+    s = sorted(xs)
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
+
+
+def expected_summary(heights: list[list[float]], layers: list[int], hidden: int) -> dict:
+    """The terrain summary GOAL.md defines, from the heights alone."""
+    bins, L = len(heights[0]), len(heights)
+    m = [median(r) for r in heights]
+    flat = [v for r in heights for v in r]
+    dev = [v - m[i] for i, r in enumerate(heights) for v in r]
+    mu = sum(dev) / len(dev)
+    rough = math.sqrt(sum((x - mu) ** 2 for x in dev) / len(dev))
+    if L == 1:
+        trend = 0.0
+    else:
+        t = [i / (L - 1) for i in range(L)]
+        tm, mm = sum(t) / L, sum(m) / L
+        trend = sum((a - tm) * (b - mm) for a, b in zip(t, m)) / sum((a - tm) ** 2 for a in t)
+    e = [median([heights[i][b] - m[i] for i in range(L)]) for b in range(bins)]
+    ridges, b = [], 0
+    while b < bins:
+        if e[b] >= 0.15:
+            first = b
+            while b + 1 < bins and e[b + 1] >= 0.15:
+                b += 1
+            ridges.append({"bins": [first, b], "channels": [first * hidden // bins, (b + 1) * hidden // bins],
+                           "height": max(e[first:b + 1])})
+        b += 1
+    ridges = sorted(ridges, key=lambda r: -r["height"])[:5]
+    d = [m[i] - m[i - 1] for i in range(1, L)]
+    steps = []
+    if d:
+        md = median([abs(x) for x in d])
+        steps = [{"after_layer": layers[i - 1], "before_layer": layers[i], "jump": d[i - 1]}
+                 for i in range(1, L) if abs(d[i - 1]) >= 0.1 and abs(d[i - 1]) >= 3 * md]
+        steps = sorted(steps, key=lambda s: -abs(s["jump"]))[:3]
+    return {"median": median(flat), "roughness": rough, "depth_trend": trend, "ridges": ridges, "steps": steps}
+
+
+FEAT_LAYERS, FEAT_RIDGE, FEAT_STEP_FROM = 6, (40, 43), 3
+
+
+def feature_weights() -> synth.Weights:
+    """6 layers, hidden 64: channels 40-43 are x6 in every layer (a ridge), layers 3-5 are x4 (a step)."""
+    rng = random.Random(2468)
+    out: synth.Weights = []
+    for layer, role, shape in synth.layout(FEAT_LAYERS, 64):
+        if role == "norm":
+            out.append((layer, role, shape, [1.0] * shape[0]))
+            continue
+        rows, cols = shape
+        vals = [rng.gauss(0, 0.02) for _ in range(rows * cols)]
+        if role != "embed":
+            axis = 0 if role in ("attn_o", "ffn_down") else 1
+            for i in range(rows):
+                for j in range(cols):
+                    if FEAT_RIDGE[0] <= (i if axis == 0 else j) <= FEAT_RIDGE[1]:
+                        vals[i * cols + j] *= 6
+            if layer >= FEAT_STEP_FROM:
+                vals = [v * 4 for v in vals]
+        out.append((layer, role, shape, vals))
+    return out
+
+
+def close(a, b, tol: float = 1e-5) -> bool:
+    return isinstance(a, (int, float)) and math.isfinite(a) and abs(a - b) <= tol
+
+
+def check_summary(t: dict, mid: str) -> dict:
+    s = t.get("summary")
+    need(isinstance(s, dict), f"{mid}: the terrain has no summary object")
+    exp = expected_summary(t["heights"], t["layers"], t["hidden"])
+    for k in ("median", "roughness", "depth_trend"):
+        need(close(s.get(k), exp[k]), f"{mid}: summary.{k} = {s.get(k)!r}, expected {exp[k]:.6g} from the heights")
+    got_r = s.get("ridges")
+    need(isinstance(got_r, list) and len(got_r) == len(exp["ridges"]),
+         f"{mid}: summary.ridges {got_r!r}, expected {len(exp['ridges'])} ridge(s): {exp['ridges']}")
+    for g, x in zip(got_r, exp["ridges"]):
+        need(g.get("bins") == x["bins"] and g.get("channels") == x["channels"] and close(g.get("height"), x["height"]),
+             f"{mid}: ridge {g!r}, expected {x}")
+    got_s = s.get("steps")
+    need(isinstance(got_s, list) and len(got_s) == len(exp["steps"]),
+         f"{mid}: summary.steps {got_s!r}, expected {exp['steps']}")
+    for g, x in zip(got_s, exp["steps"]):
+        need(g.get("after_layer") == x["after_layer"] and g.get("before_layer") == x["before_layer"] and close(g.get("jump"), x["jump"]),
+             f"{mid}: step {g!r}, expected {x}")
+    return s
+
+
+def g25(base, w):
+    t = get(base, "/api/models/feat/terrain")
+    need(isinstance(t, dict) and t.get("layers") == list(range(FEAT_LAYERS)) and t.get("hidden") == 64,
+         f"feat: expected a terrain of {FEAT_LAYERS} layers x 64 channels")
+    s = check_summary(t, "feat")
+    need(len(s["ridges"]) >= 1 and s["ridges"][0]["channels"] == [FEAT_RIDGE[0], FEAT_RIDGE[1] + 1],
+         f"feat: channels {FEAT_RIDGE[0]}-{FEAT_RIDGE[1]} are x6 in every layer, so the top ridge must be there; got {s['ridges']}")
+    need(len(s["steps"]) >= 1 and s["steps"][0]["after_layer"] == FEAT_STEP_FROM - 1 and close(s["steps"][0]["jump"], math.log10(4), 0.05),
+         f"feat: layers {FEAT_STEP_FROM}+ are x4, so the top step must be +{math.log10(4):.2f} after layer {FEAT_STEP_FROM - 1}; got {s['steps']}")
+    a, a10 = get(base, "/api/models/fam_a/terrain"), get(base, "/api/models/fam_a10/terrain")
+    sa, sa10 = check_summary(a, "fam_a"), check_summary(a10, "fam_a10")
+    need(close(sa10["median"] - sa["median"], 1.0, 1e-3) and close(sa10["roughness"], sa["roughness"], 1e-3),
+         "weights x10 must raise summary.median by exactly 1 and leave roughness unchanged")
+
+
+# ---------------------------------------------------------------- G26: the viewer explains itself
+def g26(base, w):
+    guide = viewer_text(base, "/guide", with_scripts=True)
+    low = guide.lower()
+    for word in ("layer", "channel", "ridge", "rough", "rms", "quantiz"):
+        need(word in low, f"/guide does not explain '{word}'")
+    need("capabilit" in low or "accuracy" in low, "/guide does not say what the terrain does not measure (capability, accuracy)")
+    need(low.count("<canvas") >= 3, "/guide must show at least three example terrains (smooth, a ridge, a step)")
+    for path in ("/view", "/view/fam_a", "/compare?a=fam_a&b=fam_b"):
+        need("/guide" in viewer_text(base, path), f"{path} does not link to /guide")
+    page = viewer_text(base, "/view/fam_a", with_scripts=True).lower()
+    need("summary" in page and "ridge" in page, "/view/fam_a does not show the terrain's findings (summary: ridges, steps, ...)")
+    need("pointermove" in page or "mousemove" in page, "/view/fam_a has no hover readout on the terrain (pointermove)")
+    need("?layer=" in page or "layer=" in page, "/view/fam_a: clicking the terrain must open that layer's tensors (/view/<id>?layer=<n>)")
+    one = viewer_text(base, "/view/fam_a?layer=1")
+    need("model.layers.1." in one and "model.layers.0." not in one, "/view/fam_a?layer=1 must show layer 1's tensors only")
+
+
 def corr_rows(base: str) -> dict:
     rows = get(base, "/api/analysis/correlation")
     need(isinstance(rows, list), "expected a JSON list")
@@ -669,6 +938,9 @@ OUTCOMES = [
     ("G20", "terrain is stable under quantization, separates models, keeps magnitude and outlier ridges", g20),
     ("G21", "viewer shows the terrain in 3D, alone and side by side", g21), ("G22", "correlation controls for model size", g22),
     ("G23", "shape distance vs benchmark distance (Mantel)", g23),
+    ("G24", "big model: header-only page, terrain progress, disk cache across restarts", g24),
+    ("G25", "terrain summary: level, roughness, depth trend, ridges, steps", g25),
+    ("G26", "viewer explains itself: guide, findings, hover, page per layer", g26),
 ]
 
 
@@ -681,47 +953,30 @@ def main() -> int:
     if args.gallery:
         GALLERY = Path(args.gallery)
         GALLERY.mkdir(parents=True, exist_ok=True)
+    global PYTHON
+    PYTHON = args.python
     results: list[tuple[str, str, str]] = []
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         weights = make_models(d)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
-        base = f"http://127.0.0.1:{port}"
-        log = open(d / "server.log", "w")
-        proc = subprocess.Popen([args.python, "-m", "model_viz.server", "--models-dir", str(d), "--port", str(port)],
-                                stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "PYTHONUNBUFFERED": "1"})
-        try:
-            up = False
-            for _ in range(60):
-                if proc.poll() is not None:
-                    break
-                try:
-                    urllib.request.urlopen(base + "/api/models", timeout=2).read()
-                    up = True
-                    break
-                except Exception:  # noqa: BLE001
-                    time.sleep(0.5)
-            for oid, desc, fn in OUTCOMES:
-                if not up:
-                    tail = (d / "server.log").read_text()[-200:].strip().replace("\n", " | ")
-                    results.append((oid, desc, f"server did not start: {tail or 'no output'}"))
-                    continue
-                try:
-                    fn(base, weights)
-                    results.append((oid, desc, ""))
-                except Fail as e:
-                    results.append((oid, desc, str(e)))
-                except Exception as e:  # noqa: BLE001
-                    results.append((oid, desc, f"check error: {type(e).__name__}: {e}"))
-        finally:
-            proc.terminate()
+        with tempfile.TemporaryDirectory() as cache:
+            proc, base, log = start_server(args.python, d, Path(cache), d / "server.log")
             try:
-                proc.wait(5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            log.close()
+                for oid, desc, fn in OUTCOMES:
+                    if proc is None:
+                        tail = (d / "server.log").read_text()[-200:].strip().replace("\n", " | ")
+                        results.append((oid, desc, f"server did not start: {tail or 'no output'}"))
+                        continue
+                    try:
+                        fn(base, weights)
+                        results.append((oid, desc, ""))
+                    except Fail as e:
+                        results.append((oid, desc, str(e)))
+                    except Exception as e:  # noqa: BLE001
+                        results.append((oid, desc, f"check error: {type(e).__name__}: {e}"))
+            finally:
+                if proc is not None:
+                    stop_server(proc, log)
     for oid, desc, err in results:
         print(f"{'FAIL' if err else 'PASS'} {oid} {desc}" + (f": {err}" if err else ""))
     passed = sum(1 for *_, e in results if not e)

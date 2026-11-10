@@ -62,6 +62,60 @@ like a mountain range seen from above at an angle.
   the reference at a glance, it is not done, whatever the checks say.
 - The terrain replaces the sculpture. Remove `/api/models/<id>/sculpture` and its viewer code.
 
+**Fast enough to use on a real model**
+
+Opening Nemotron-3.5-Bolt Q4_K_M (6.2 GB, 720 tensors) cold took minutes. Measured on the
+maintainer's Mac: the model page waited 27 s for statistics of all 720 tensors before sending a
+byte, and the terrain took 66 s alone but 160 s while the page's images rendered next to it.
+- The page comes first. `/view/<id>` answers from the file header alone (names, shapes, dtypes),
+  in about a second for any model size. Statistics, renders and the terrain load into it
+  afterwards; nothing on the page waits for the whole model to be read.
+- Show progress, never a frozen "Loading...": while the terrain is computed the page shows how
+  far it is (tensors done of total) and roughly how long is left.
+- Pay once. The terrain, statistics and fingerprint are cached on disk, keyed by the file's
+  signature, so restarting the server or reopening the page is instant, and a changed file is
+  recomputed, never served stale.
+- Read at memory speed. Dequantize contiguous runs of blocks; do not gather element by element.
+  The current terrain reads Q4_K through the fancy-index path at about 55 M weights/s, while
+  dequantizing the same blocks contiguously runs at 750-950 M weights/s on the same machine.
+- The rest of the page must not starve the terrain: do not request 720 renders at once (show
+  tensors grouped by layer, rendering a group when it is opened), and keep heavy work from
+  blocking the server's other requests.
+- Targets, on the maintainer's Mac with that Nemotron file: page in under 2 s, terrain cold in
+  under 30 s, terrain after a server restart in under 1 s.
+
+**Explain what the picture means**
+
+A person who has never seen a terrain should be able to read one, and to tell what it does
+not say.
+- Point at it. Hovering over (or tapping) the terrain shows that spot in words: layer N,
+  channels a to b, RMS (as a number, and as "x times this model's median"). Clicking it opens
+  the tensors of that layer, so the person can see the weight matrices behind a ridge.
+- Say what stands out. Next to every terrain, a short list of findings in plain words, computed
+  by the server (the `summary` under Contract, `terrain`) so they are the same everywhere:
+  the overall level, how rough the model is, whether its weights grow or shrink with depth,
+  its ridges (which channels, how much higher) and its steps (between which layers). Selecting
+  a finding highlights it in the 3D view.
+- A guide. `/guide`, linked from every page, explains in a few short paragraphs:
+  - how a file becomes the terrain: tensors, dequantized, grouped by layer and by the hidden
+    channels they read or write, height = log10 RMS;
+  - what to look for: ridges (channels the model leans on in many layers, the outlier features
+    that make quantization hard), roughness, slopes and steps along depth, and the level;
+  - what it is for: telling models apart, recognizing a quantized or fine-tuned copy, and
+    seeing where low-bit quantization will hurt;
+  - and what it does not say: it is not a measure of capability or accuracy. Whether shape
+    predicts ability is the open question the analysis tests, flagged unreliable below 10
+    models; say so in those words.
+  It shows at least three small example terrains drawn by the same renderer (smooth, one
+  ridge, a step), each labelled with what to notice.
+- The single-tensor view says what its axes are too: rows are output units, columns are input
+  channels, height is the weight value on a fixed absolute scale, and a stripe along a column
+  is an outlier input channel. Hover shows row, column and value.
+- The compare page says how far apart the two models are (the G18 distance, and where that
+  pair falls among all pairs of served models), and can show where they differ.
+- Words, not jargon, and short. The 3D view itself stays clean (no axes inside it, as above):
+  labels, readouts and findings sit next to it or float over it only while pointing.
+
 **Fingerprint, not just statistics**
 - Per tensor: scale (RMS), tail weight (kurtosis, outlier fraction), spectral decay for 2-D
   tensors, and a position-aware profile (norm per input channel, resampled to a fixed length).
@@ -125,10 +179,14 @@ below. Each outcome has an id; the check prints one `PASS` or `FAIL` line per ou
 | G21 | The viewer shows the terrain in 3D, on its own and two side by side |
 | G22 | Correlations report p, q and the partial correlation controlling for model size |
 | G23 | Shape distance is tested against benchmark distance (Mantel) |
+| G24 | A big model's page answers from the header, the terrain reports progress, and the terrain survives a restart in the disk cache |
+| G25 | The terrain comes with a summary: level, roughness, depth trend, ridges and steps, exactly as defined |
+| G26 | The viewer explains itself: a guide with examples, findings and hover next to the terrain, a page per layer |
 
-Build in this order: G15-G16, then G17-G18, then G19-G21, then G22-G23. Each step consumes the
-one before it: the terrain and the fingerprint read the same per-channel norms, and the analysis
-uses both.
+Build in this order: G15-G16, then G17-G18, then G19-G21, then G22-G23, then G24-G26. Each step
+consumes the one before it: the terrain and the fingerprint read the same per-channel norms, and
+the analysis uses both. G24 comes first of the last three: nobody learns from a page that does
+not load.
 
 ## Contract
 
@@ -172,7 +230,8 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
   "metric": string}`: a symmetric matrix of finite distances over the fingerprints of all listed
   models, zero on the diagonal.
 - `GET /api/models/<id>/terrain` -> `{"version": int, "hidden": int, "bins": int,
-  "layers": [int, ...], "heights": [[number, ...], ...]}`: the whole-model terrain.
+  "layers": [int, ...], "heights": [[number, ...], ...], "summary": {...}}`: the whole-model
+  terrain.
   - Shapes are in PyTorch order, `[out, in]` (a GGUF tensor's stored dimensions reversed).
   - `hidden` is the last dimension of the token embedding (role `embed`); without one, the most
     common dimension among the tensors with two or more dimensions.
@@ -188,6 +247,32 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
     `layers[i]` and all channels in bin `b`, `S` is the sum of squared weights and `N` their count.
   - Deterministic. Weights x10 raise every height by exactly 1. Streamed one tensor at a time,
     so a model larger than RAM works; cache it like the fingerprint.
+  - `summary`: `{"median", "roughness", "depth_trend", "ridges", "steps"}`, computed from
+    `heights` alone. Let `m_i` be the median of row `i` (the median of an even count is the mean
+    of the middle two) and `L` the number of rows.
+    - `median`: the median of all heights.
+    - `roughness`: the population standard deviation, over all cells, of `heights[i][b] - m_i`.
+    - `depth_trend`: the least-squares slope of `m_i` against `t_i = i / (L - 1)`, so it is the
+      change in decades from the first layer to the last; `0` when `L == 1`.
+    - `ridges`: let `e_b` be the median over rows of `heights[i][b] - m_i`. A ridge is a maximal
+      run of adjacent bins `first..last` with every `e_b >= 0.15`. Each is `{"bins": [first,
+      last], "channels": [floor(first * hidden / bins), floor((last + 1) * hidden / bins)],
+      "height": max e_b in the run}`; at most 5, highest first.
+    - `steps`: for `i >= 1` let `d_i = m_i - m_(i-1)`. A step is a `d_i` with `|d_i| >= 0.1` and
+      `|d_i| >= 3 * median(|d|)`. Each is `{"after_layer": layers[i-1], "before_layer":
+      layers[i], "jump": d_i}`; at most 3, largest `|jump|` first.
+  - `GET /api/models/<id>/terrain/status` -> `{"state", "done", "total"}`, without starting any
+    work. `state` is `"missing"` (not computed and not cached), `"computing"`, `"ready"` or
+    `"error"`; `done` and `total` count the counted tensors, `0 <= done <= total`, and
+    `done == total` when ready.
+- **Cache.** The server keeps its disk cache in the directory named by the environment variable
+  `MODEL_VIZ_CACHE` (a `--cache-dir` option may also set it), by default `~/.cache/model-viz`.
+  Entries are keyed by the model's resolved path and file signature and the payload version, are
+  never pickles, and a damaged entry is recomputed. A new server on the same cache directory
+  serves a cached terrain without reading the model's weights.
+- `GET /view/<id>?layer=<n>` -> the model page showing only layer `n`'s tensors (the target of a
+  click on the terrain). `GET /guide` -> the guide page, linked from `/view`, every `/view/<id>`
+  and `/compare`.
 - `GET /api/analysis/correlation` -> JSON list of `{"descriptor", "benchmark", "pearson",
   "spearman", "n", "p_value", "q_value", "partial_pearson"}`, one per (descriptor, benchmark)
   pair with at least 3 models having a score.
@@ -227,6 +312,11 @@ test. They are still required:
   them (listing, every tensor, shape, fingerprint, terrain, three renders, peak memory). The
   maintainer runs it; a failure there becomes an issue and outranks every other gap.
 - **Memory.** Fingerprinting a model larger than RAM keeps memory flat, one tensor at a time.
+- **Speed on a real model.** The Nemotron targets under "Fast enough to use": page under 2 s,
+  terrain cold under 30 s, under 1 s after a restart. G24 checks the shape of this (header-only
+  page, progress, disk cache) on a synthetic file; only the real file shows the speed.
+- **Whether the explanations help.** G26 checks that the guide, findings and hover exist. Whether
+  a newcomer can read a terrain with them is a `needs-human` call: show the screenshots.
 - **Enough models.** The claim "shape predicts ability" needs 20 or more real models from
   several families with benchmark scores. The check proves the method, not the finding.
 
