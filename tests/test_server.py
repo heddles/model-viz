@@ -618,9 +618,9 @@ def rcache(tmp_path, monkeypatch):
     calls = []
     real = srvmod.render_png
 
-    def counting(pts):
+    def counting(pts, *a, **k):
         calls.append(1)
-        return real(pts)
+        return real(pts, *a, **k)
 
     monkeypatch.setattr(srvmod, "render_png", counting)
     srv = make_server(d, 0)
@@ -631,6 +631,36 @@ def rcache(tmp_path, monkeypatch):
 
 
 W = [[1.0, 2.0, 0.0], [5.0, -1.0, 3.0]]
+
+
+def _wh(b):
+    import struct
+
+    return struct.unpack(">II", b[16:24])
+
+
+def test_render_dims_honoured(rcache):
+    d, url, calls, _ = rcache
+    write_st(d / "m.safetensors", [("w", W)])
+    u = url + "/api/models/m/render.png?tensor=w"
+    assert _wh(body(u + "&width=40&height=70")) == (40, 70)
+    assert _wh(body(u + "&width=4096&height=1")) == (4096, 1)
+    assert _wh(body(u + "&width=50")) == (50, 256)
+    assert _wh(body(u + "&height=50")) == (256, 50)
+    assert body(u) == body(u + "&width=256&height=256")
+
+
+def test_render_sizes_coexist_and_invalidate(rcache):
+    d, url, calls, _ = rcache
+    p = d / "m.safetensors"
+    write_st(p, [("w", W)])
+    a, b = url + "/api/models/m/render.png?tensor=w&width=30&height=40", url + "/api/models/m/render.png?tensor=w&width=60"
+    for _ in range(2):
+        assert _wh(body(a)) == (30, 40) and _wh(body(b)) == (60, 256)
+    assert len(calls) == 2
+    write_st(p, [("w", W), ("x", W)])
+    assert _wh(body(a)) == (30, 40)
+    assert len(calls) == 3
 
 
 def test_render_cached_once(rcache):
@@ -1126,7 +1156,8 @@ def test_render_dim_valid(rdim, q):
     st, data, h = raw(rdim + "?tensor=w" + q)
     assert st == 200 and h.get_content_type() == "image/png"
     w, ht = _ihdr(data)
-    assert 256 <= w <= 4096 and 256 <= ht <= 4096
+    want = {"": (256, 256), "&width=256&height=256": (256, 256), "&width=4096&height=4096": (4096, 4096), "&width=1": (1, 256)}
+    assert (w, ht) == want[q]
 
 
 def test_render_dim_validated_first(rdim, monkeypatch):
@@ -1139,6 +1170,18 @@ def test_render_dim_validated_first(rdim, monkeypatch):
     assert st == 400 and "4096" in b["error"]
     st, b, _ = req(rdim + "?width=99999999")
     assert st == 400 and b["error"] == "missing tensor parameter"
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "99999", "-1", ""])
+@pytest.mark.parametrize("dim", ["width", "height"])
+def test_render_repeated_invalid_dim_400(rcache, bad, dim):
+    d, url, calls, _ = rcache
+    write_st(d / "m.safetensors", [("w", W)])
+    u = url + "/api/models/m/render.png?tensor=w"
+    for q in (f"&{dim}=10&{dim}={bad}", f"&{dim}={bad}&{dim}=10"):
+        status, data, _ = req(u + q)
+        assert status == 400 and data == {"error": f"{dim} must be an integer from 1 to 4096"}
+    assert calls == []
 
 
 @pytest.mark.parametrize("param", ["width", "height"])

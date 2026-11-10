@@ -246,3 +246,30 @@ def test_size_param_ignored(base):
         assert st == 200 and h["Content-Type"] == "image/png"
         assert b.startswith(b"\x89PNG\r\n\x1a\n") and b == b0
         assert struct.unpack(">II", b[16:24]) == struct.unpack(">II", b0[16:24])
+
+
+import struct as _st
+import zlib as _zl
+
+from model_viz.render import render_png as _rp
+
+
+def _pts(r, c):
+    return [[i / max(r - 1, 1), j / max(c - 1, 1), ((i + j) % 5) / 2 - 1] for i in range(r) for j in range(c)]
+
+
+@pytest.mark.parametrize("w,h", [(1, 1), (1, 300), (300, 1), (100, 300), (300, 100), (256, 256), (4096, 4096)])
+@pytest.mark.parametrize("shape", [(5, 6), (1, 50)])
+def test_render_dims_ihdr(w, h, shape):
+    b = _rp(_pts(*shape), w, h)
+    assert _st.unpack(">II", b[16:24]) == (w, h)
+    n = _st.unpack(">I", b[33:37])[0]
+    assert len(_zl.decompress(b[41 : 41 + n])) == h * (1 + 3 * w)
+
+
+def test_render_small_paths_and_compat():
+    for pts in (_pts(3, 3), _pts(1, 50), [[0.1, 0.9, 0.5], [0.7, 0.2, -1]], []):
+        for w, h in ((3, 3), (40, 17), (2, 2)):
+            assert _st.unpack(">II", _rp(pts, w, h)[16:24]) == (w, h)
+        assert _rp(pts) == _rp(pts, 256, 256)
+    assert _rp(_pts(5, 6), 50, 60) == _rp(_pts(5, 6), 50, 60) != _rp(_pts(5, 6), 60, 50)

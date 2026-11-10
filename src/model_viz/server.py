@@ -16,7 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from model_viz.sharded import is_index, model_stem, path_signature, referenced_names
-from model_viz.render import render_png
+from model_viz.render import SIZE, render_png
 from model_viz.fingerprint import model_distances, model_fingerprint
 from model_viz.terrain import model_terrain
 from model_viz.shape import model_shape, tensor_entry, tensor_points
@@ -227,7 +227,7 @@ RENDER_CACHE_MAX = 32
 
 
 class RenderCache:
-    """Bounded thread-safe LRU of PNG bytes keyed by (resolved path, signature, tensor)."""
+    """Bounded thread-safe LRU of PNG bytes keyed by (resolved path, signature, tensor, width, height)."""
 
     def __init__(self, maxsize: int = RENDER_CACHE_MAX) -> None:
         self.maxsize = maxsize
@@ -243,7 +243,7 @@ class RenderCache:
 
     def put(self, key, png: bytes) -> None:
         with self._lock:
-            for k in [k for k in self._d if k[0] == key[0] and k[2] == key[2] and k != key]:
+            for k in [k for k in self._d if k[0] == key[0] and k[2] == key[2] and k[1] != key[1]]:
                 del self._d[k]
             self._d[key] = png
             self._d.move_to_end(key)
@@ -400,11 +400,13 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
             extra["truncated"] = True
         raise ApiError(400, "missing tensor parameter", extra)
     dims = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
-    _render_dim(dims, "width")  # validated only; output is fixed-size
-    _render_dim(dims, "height")
+    w = _render_dim(dims, "width")
+    h = _render_dim(dims, "height")
+    w = SIZE if w is None else w
+    h = SIZE if h is None else h
     cache = handler.server.render_cache
     try:
-        key = (str(path.resolve()), path_signature(path), name)  # signature taken before reading
+        key = (str(path.resolve()), path_signature(path), name, w, h)  # signature taken before reading
     except (ValueError, OSError) as exc:
         raise _read_error(mid, path, exc) from exc
     png = cache.get(key)
@@ -415,7 +417,7 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
             raise _read_error(mid, path, exc) from exc
         if found is None:
             raise ApiError(404, "unknown tensor")
-        png = bytes(render_png(tensor_points(*found)))  # no lock held while rendering
+        png = bytes(render_png(tensor_points(*found), w, h))  # no lock held while rendering
         cache.put(key, png)
     return 200, (b"image/png", png)
 
