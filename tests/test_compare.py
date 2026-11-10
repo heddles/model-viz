@@ -1,7 +1,24 @@
 import json
 
+import numpy as np
+
 from tests.test_viewer import _local, get
-from tests.test_sculpture import model
+
+HF = {"attn_q": "self_attn.q_proj", "attn_k": "self_attn.k_proj", "attn_v": "self_attn.v_proj",
+      "attn_o": "self_attn.o_proj", "ffn_gate": "mlp.gate_proj", "ffn_up": "mlp.up_proj",
+      "ffn_down": "mlp.down_proj"}
+
+
+def model(seed, layers=2, scale=1.0):
+    r = np.random.default_rng(seed)
+    t = [("model.embed_tokens.weight", r.normal(size=(16, 8)))]
+    for i in range(layers):
+        p = f"model.layers.{i}."
+        for nm in HF.values():
+            t.append((p + nm + ".weight", r.normal(size=(8, 8))))
+        t.append((p + "input_layernorm.weight", r.normal(size=8)))
+    t += [("model.norm.weight", r.normal(size=8)), ("lm_head.weight", r.normal(size=(16, 8)))]
+    return [(n, a * scale) for n, a in t]
 
 
 def _srv(tmp_path):

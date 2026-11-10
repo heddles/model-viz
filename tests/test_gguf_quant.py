@@ -838,7 +838,7 @@ def test_server_kquant(tmp_path):
         assert by["q4k"]["dtype"] == "Q4_K" and by["q6k"]["dtype"] == "Q6_K"
         assert by["q4k"]["mean"] == pytest.approx(ref_all("Q4_K", q4).astype(np.float64).mean(), rel=1e-4, abs=1e-9)
         assert by["q6k"]["mean"] == pytest.approx(ref_all("Q6_K", q6).astype(np.float64).mean(), rel=1e-4, abs=1e-9)
-        for ep in ("shape", "fingerprint", "sculpture"):
+        for ep in ("shape", "fingerprint"):
             assert req(b + f"/api/models/m/{ep}")[0] == 200
         for tn in ("q4k", "q6k"):
             with urllib.request.urlopen(b + f"/api/models/m/render.png?tensor={tn}") as r:
