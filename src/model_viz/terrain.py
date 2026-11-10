@@ -11,7 +11,12 @@ from model_viz.fingerprint import _read, classify
 from model_viz.gguf_quant import STATS_CHUNK
 from model_viz.readers import read_values
 
-TERRAIN_VERSION = 1
+TERRAIN_VERSION = 2
+RIDGE_MIN = 0.15
+MAX_RIDGES = 5
+STEP_MIN = 0.1
+STEP_RATIO = 3.0
+MAX_STEPS = 3
 MAX_BINS = 64
 FLOOR = 1e-12
 NOTE_NO_HIDDEN = "No terrain: could not determine the hidden size from tensor shapes."
@@ -77,6 +82,46 @@ def counted_tensors(headers, hidden: int | None = None) -> list[str]:
     return [n for n, s in pairs if _counted(n, s, hid)]
 
 
+def terrain_summary(heights, layers, hidden: int) -> dict:
+    neutral = {"median": 0.0, "roughness": 0.0, "depth_trend": 0.0, "ridges": [], "steps": []}
+    h = np.asarray(heights, float)
+    if h.ndim != 2 or h.size == 0 or not np.isfinite(h).all():
+        return neutral
+    L, B = h.shape
+    m = np.median(h, axis=1)
+    dev = h - m[:, None]
+    if L == 1:
+        trend = 0.0
+    else:
+        t = np.arange(L) / (L - 1)
+        tc = t - t.mean()
+        trend = float((tc * (m - m.mean())).sum() / (tc ** 2).sum())
+    e = np.median(dev, axis=0)
+    ridges = []
+    b = 0
+    while b < B:
+        if e[b] >= RIDGE_MIN:
+            a = b
+            while b + 1 < B and e[b + 1] >= RIDGE_MIN:
+                b += 1
+            ridges.append({"bins": [a, b], "channels": [a * hidden // B, (b + 1) * hidden // B],
+                           "height": float(e[a:b + 1].max())})
+        b += 1
+    ridges.sort(key=lambda r: -r["height"])
+    steps = []
+    if L > 1:
+        d = np.diff(m)
+        md = np.median(np.abs(d))
+        for i in range(1, L):
+            ad = abs(d[i - 1])
+            if ad >= STEP_MIN and ad >= STEP_RATIO * md:
+                steps.append({"after_layer": int(layers[i - 1]), "before_layer": int(layers[i]),
+                              "jump": float(d[i - 1])})
+        steps.sort(key=lambda x: -abs(x["jump"]))
+    return {"median": float(np.median(h)), "roughness": float(dev.std()), "depth_trend": trend,
+            "ridges": ridges[:MAX_RIDGES], "steps": steps[:MAX_STEPS]}
+
+
 def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int], None] | None = None) -> dict:
     shapes = [(n, tuple(s)) for n, s, _ in read_values(path)]
     hidden = terrain_hidden(shapes)
@@ -120,6 +165,8 @@ def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int],
         heights.append([float(v) for v in h])
     out = {"version": TERRAIN_VERSION, "hidden": hidden, "bins": bins,
            "layers": [int(L) for L in layers], "heights": heights}
+    # Degenerate payloads (no hidden / no layers) deliberately omit "summary".
+    out["summary"] = terrain_summary(heights, out["layers"], hidden)
     flat = [v for row in heights for v in row]
     if len(flat) > 1 and all(np.isfinite(flat)) and len(set(flat)) == 1:
         out["note"] = NOTE_FLAT
