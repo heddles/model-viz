@@ -299,7 +299,7 @@ def h_mantel(handler: "Handler", m: re.Match) -> tuple[int, object]:
     res = read_benchmarks(d)
     if res.reason:
         handler.resp_headers["X-Benchmarks-Warning"] = res.reason
-    return 200, mantel_rows(list_models(d), res.data, res.reason)
+    return 200, mantel_rows(list_models(d), res.data)
 
 
 def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
