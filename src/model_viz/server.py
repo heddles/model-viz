@@ -329,15 +329,15 @@ def _check_layer(path: str, rows: list[dict]) -> str | None:
     q = parse_qs(urlsplit(path).query, keep_blank_values=True)
     if "layer" not in q:
         return None
-    v = q["layer"][0]
     layers = {classify(r["name"])[0] for r in rows} - {None}
     if not layers:
         return "this model has no layers"
     lo, hi = min(layers), max(layers)
-    if not (v.isascii() and v.isdigit()) or len(v) > 9:
-        return f"layer must be a non-negative integer (valid layers: {lo}\u2013{hi})"
-    if not lo <= int(v) <= hi:
-        return f"layer {int(v)} is out of range (valid layers: {lo}\u2013{hi})"
+    for v in q["layer"]:
+        if not (v.isascii() and v.isdigit()) or len(v) > 9:
+            return f"layer must be a non-negative integer (valid layers: {lo}\u2013{hi})"
+        if not lo <= int(v) <= hi:
+            return f"layer {int(v)} is out of range (valid layers: {lo}\u2013{hi})"
     return None
 
 

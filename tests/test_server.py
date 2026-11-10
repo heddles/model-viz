@@ -1303,7 +1303,37 @@ def test_view_layer_error_order(layered):
     assert _http(layered, "GET", "/view/bad?layer=abc")[0] == 422
 
 
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("qs", ["layer=0&layer=x", "layer=x&layer=0", "layer=0&layer=2&layer=x",
+                                "layer=0&layer=99", "layer=2&layer=7"])
+def test_view_layer_repeated_invalid_is_400(layered, method, qs):
+    assert _http(layered, method, f"/view/lay?{qs}")[0] == 400
+
+
+def test_view_layer_repeated_invalid_message(layered):
+    st, _, b = _http(layered, "GET", "/view/lay?layer=0&layer=x")
+    assert st == 400 and b"Invalid layer" in b
+
+
+@pytest.mark.parametrize("qs", ["layer=1", "layer=1&layer=1"])
+def test_view_layer_repeated_valid(tmp_path, qs):
+    d = tmp_path / "m"
+    d.mkdir()
+    write_st(d / "lay.safetensors", [(f"model.layers.{i}.w", A) for i in range(3)])
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        st, _, b = _http(f"http://127.0.0.1:{srv.server_address[1]}", "GET", f"/view/lay?{qs}")
+        assert st == 200 and b"model.layers.1." in b and b"model.layers.0." not in b
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(5)
+
+
 def test_layer_first_value_wins(tmp_path):
+    # When every repeated value is valid, the first one wins (200); any invalid one is 400.
     d = tmp_path / "m"
     d.mkdir()
     write_st(d / "lay.safetensors", [(f"model.layers.{i}.w", A) for i in range(3)])
