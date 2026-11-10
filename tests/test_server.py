@@ -1182,3 +1182,19 @@ def test_render_repeated_invalid_dim_400(rcache, bad, dim):
         status, data, _ = req(u + q)
         assert status == 400 and data == {"error": f"{dim} must be an integer from 1 to 4096"}
     assert calls == []
+
+
+@pytest.mark.parametrize("param", ["width", "height"])
+@pytest.mark.parametrize("vals", [("1", "99999"), ("99999", "1"), ("abc", "5"), ("5", "abc"), ("5", "0"), ("5", ""), ("5", "+5")])
+def test_render_dim_repeated_invalid(rdim, param, vals):
+    q = "&".join(f"{param}={v}" for v in vals)
+    st, b, _ = req(f"{rdim}?tensor=w&{q}")
+    assert st == 400 and "4096" in b["error"] and param in b["error"]
+
+
+@pytest.mark.parametrize("param", ["width", "height"])
+def test_render_dim_repeated_valid(rdim, param):
+    st, single, h = raw(f"{rdim}?tensor=w&{param}=256")
+    st2, rep, h2 = raw(f"{rdim}?tensor=w&{param}=256&{param}=256")
+    assert st == st2 == 200 and h2.get_content_type() == "image/png"
+    assert _ihdr(single) == _ihdr(rep)
