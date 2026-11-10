@@ -528,53 +528,93 @@ def g18(base, w):
     need(x10 > 2 * q8, f"the same weights x10 are {x10:.4g} away, only {x10 / max(q8, 1e-12):.1f}x a Q8_0 copy; magnitude must matter")
 
 
-def sculpture(base: str, mid: str) -> dict:
-    s = get(base, f"/api/models/{mid}/sculpture")
-    v, f, c, lov = (s.get(k) for k in ("vertices", "faces", "colors", "layer_of_vertex"))
-    need(s.get("layers") == 2, f"layers {s.get('layers')!r}, expected 2")
-    need(isinstance(v, list) and isinstance(f, list) and isinstance(c, list) and isinstance(lov, list), "need vertices, faces, colors, layer_of_vertex")
-    need(len(v) == len(c) == len(lov), "vertices, colors and layer_of_vertex must have the same length")
-    need(0 < len(v) <= 200_000 and 12 * 2 <= len(f) <= 400_000, f"{len(v)} vertices and {len(f)} faces; need <= 200000 / 400000 and >= 24 faces")
-    need(all(finite_list(p, 3) for p in v), "bad vertex")
-    need(all(finite_list(p, 3) and all(0 <= x <= 1 for x in p) for p in c), "colors must be [r, g, b] in 0..1")
-    need(all(isinstance(t, list) and len(t) == 3 and all(isinstance(i, int) and 0 <= i < len(v) for i in t) and len(set(t)) == 3 for t in f), "bad face")
-    zs: dict[int, list[float]] = {}
-    for p, layer in zip(v, lov):
-        need(isinstance(layer, int), "layer_of_vertex must hold integers (-1 for parts that belong to no layer)")
-        if layer >= 0:
-            zs.setdefault(layer, []).append(p[2])
-    need(sorted(zs) == [0, 1], f"layers present: {sorted(zs)}")
-    need(all(len(z) >= 64 for z in zs.values()), "a layer has fewer than 64 vertices: that is a box, not a shape")
-    means = [sum(zs[i]) / len(zs[i]) for i in (0, 1)]
-    need(means[0] < means[1], "layers must be ordered along +z: layer 0 below layer 1")
-    return s
+# ---------------------------------------------------------------- the terrain (G19-G21)
+TERRAIN_BINS = 64
 
 
-def sculpt_dist(a: dict, b: dict) -> float:
-    need(len(a["vertices"]) == len(b["vertices"]), "models with the same structure must give meshes with the same vertex count")
-    return sum(math.dist(p, q) for p, q in zip(a["vertices"], b["vertices"])) / len(a["vertices"])
+def expected_terrain(ws: synth.Weights) -> list[list[float]]:
+    """The terrain heights GOAL.md defines, computed from the weights the fixture wrote."""
+    hidden = next(shape[-1] for _, role, shape, _ in ws if role == "embed")
+    bins = min(TERRAIN_BINS, hidden)
+    edges = [b * hidden // bins for b in range(bins + 1)]
+    acc: dict[int, tuple[list[float], list[int]]] = {}
+    for layer, role, shape, vals in ws:
+        if layer is None or len(shape) < 2 or hidden not in shape:
+            continue
+        cand = [i for i, n in enumerate(shape) if n == hidden]
+        axis = 0 if role in ("attn_o", "ffn_down") and 0 in cand else (1 if 1 in cand else cand[0])
+        rows, cols = shape
+        s, n = acc.setdefault(layer, ([0.0] * hidden, [0] * hidden))
+        for i in range(rows):
+            for j in range(cols):
+                c = j if axis == 1 else i
+                s[c] += vals[i * cols + j] ** 2
+                n[c] += 1
+    out = []
+    for layer in sorted(acc):
+        s, n = acc[layer]
+        out.append([math.log10(max(math.sqrt(sum(s[edges[b]:edges[b + 1]]) / sum(n[edges[b]:edges[b + 1]])), 1e-12))
+                    for b in range(bins)])
+    return out
+
+
+def quantized(ws: synth.Weights, quant: str) -> synth.Weights:
+    """What a reader must see after dequantizing write_family_gguf(ws, quant)."""
+    enc, dec = synth.CODECS[quant]
+    return [(layer, role, shape, vals if role == "norm" else dec(enc(vals))) for layer, role, shape, vals in ws]
+
+
+def terrain(base: str, mid: str) -> list[list[float]]:
+    t = get(base, f"/api/models/{mid}/terrain")
+    need(isinstance(t, dict), "expected a JSON object")
+    need(t.get("hidden") == 64, f"{mid}: hidden {t.get('hidden')!r}, expected 64 (the token embedding width)")
+    need(t.get("bins") == 64, f"{mid}: bins {t.get('bins')!r}, expected min(64, hidden) = 64")
+    need(t.get("layers") == [0, 1], f"{mid}: layers {t.get('layers')!r}, expected [0, 1] (one row per layer, in order)")
+    h = t.get("heights")
+    need(isinstance(h, list) and len(h) == 2 and all(finite_list(r, 64) for r in h), f"{mid}: heights must be 2 rows of 64 finite numbers")
+    return h
+
+
+def max_err(got: list[list[float]], exp: list[list[float]]) -> float:
+    return max(abs(x - y) for rg, re_ in zip(got, exp) for x, y in zip(rg, re_))
+
+
+def mean_diff(a: list[list[float]], b: list[list[float]]) -> float:
+    return sum(abs(x - y) for ra, rb in zip(a, b) for x, y in zip(ra, rb)) / sum(len(r) for r in a)
 
 
 def g19(base, w):
-    for mid in ("fam_a", "fam_a_q8"):
-        sculpture(base, mid)
-    need(sculpture(base, "fam_a") == sculpture(base, "fam_a"), "sculpture is not deterministic")
+    exp = expected_terrain(FIX["fam_a"])
+    got = terrain(base, "fam_a")
+    err = max_err(got, exp)
+    need(err <= 1e-3, f"fam_a heights are off by up to {err:.3g} decades from log10 RMS per (layer, channel bin); see GOAL.md 'terrain'")
+    q8 = terrain(base, "fam_a_q8")
+    err = max_err(q8, expected_terrain(quantized(FIX["fam_a"], "Q8_0")))
+    need(err <= 2e-3, f"the same model as a Q8_0 GGUF (llama.cpp names, GGUF dimension order) is off by {err:.3g} decades")
+    need(terrain(base, "fam_a") == got, "terrain is not deterministic")
 
 
 def g20(base, w):
-    a, q8, q4, b, x10 = (sculpture(base, m) for m in ("fam_a", "fam_a_q8", "fam_a_q4", "fam_b", "fam_a10"))
-    ab, aq8, aq4, a10 = sculpt_dist(a, b), sculpt_dist(a, q8), sculpt_dist(a, q4), sculpt_dist(a, x10)
-    need(ab > 0, "two different models gave the same sculpture")
-    need(aq8 < 0.5 * ab, f"Q8_0 copy {aq8:.4g} from its original vs {ab:.4g} for an unrelated model; need < 50%")
-    need(aq4 < 0.8 * ab, f"Q4_0 copy {aq4:.4g} from its original vs {ab:.4g} for an unrelated model; need < 80%")
-    need(a10 > 2 * aq8, f"the same weights x10 are only {a10:.4g} away (Q8_0 copy: {aq8:.4g}); the sculpture must not normalize magnitude away")
+    a, q8, q4, b, x10 = (terrain(base, m) for m in ("fam_a", "fam_a_q8", "fam_a_q4", "fam_b", "fam_a10"))
+    ab, aq8, aq4 = mean_diff(a, b), mean_diff(a, q8), mean_diff(a, q4)
+    need(ab > 0.05, f"an unrelated model with the same statistics differs by only {ab:.4g} decades on average")
+    need(aq8 < 0.05 * ab, f"a Q8_0 copy differs by {aq8:.4g}, an unrelated model by {ab:.4g}; need < 5%")
+    need(aq4 < 0.15 * ab, f"a Q4_0 copy differs by {aq4:.4g}, an unrelated model by {ab:.4g}; need < 15%")
+    shift = [y - x for ra, rb in zip(a, x10) for x, y in zip(ra, rb)]
+    need(all(abs(d - 1) <= 1e-3 for d in shift), f"weights x10 must raise every height by exactly 1 (log10); got {min(shift):.4g}..{max(shift):.4g}")
+    ridge = max(max(r) - sorted(r)[len(r) // 2] for r in a)
+    need(ridge >= 0.4, f"the outlier input channels rise only {ridge:.3g} decades above the median: they must stand out as ridges")
 
 
 def g21(base, w):
     page = viewer_text(base, "/view/fam_a", with_scripts=True).lower()
-    need("/sculpture" in page, "/view/fam_a does not load /api/models/<id>/sculpture")
-    need("<canvas" in page and ("webgl" in page or "three" in page), "no <canvas> with WebGL showing the sculpture")
-    need(any(k in page for k in ("pointerdown", "mousedown", "orbitcontrols", "wheel")), "no pointer handling: the sculpture cannot be rotated")
+    need("/terrain" in page, "/view/fam_a does not load /api/models/<id>/terrain")
+    need("/sculpture" not in page, "/view/fam_a still loads the old sculpture; the terrain replaces it")
+    need("<canvas" in page and ("webgl" in page or "three" in page), "no <canvas> with WebGL showing the terrain")
+    need(any(k in page for k in ("pointerdown", "mousedown", "orbitcontrols", "wheel")), "no pointer handling: the terrain cannot be rotated")
+    need("/compare" in viewer_text(base, "/view").lower(), "/view has no link to /compare (two terrains side by side)")
+    cmp_page = viewer_text(base, "/compare?a=fam_a&b=fam_b", with_scripts=True).lower()
+    need("/terrain" in cmp_page and "<canvas" in cmp_page, "/compare?a=..&b=.. does not show two terrains")
 
 
 def corr_rows(base: str) -> dict:
@@ -625,8 +665,9 @@ OUTCOMES = [
     ("G13", "viewer is interactive 3D", g13), ("G14", "sharded checkpoints are one model", g14),
     ("G15", "GGUF quantized types (Q8_0, Q4_0, BF16, F16) are dequantized", g15), ("G16", "FP8 safetensors are decoded", g16),
     ("G17", "per-layer, per-role fingerprint", g17), ("G18", "quantized copies stay near the original", g18),
-    ("G19", "whole-model sculpture mesh", g19), ("G20", "sculpture is stable under quantization and shows magnitude", g20),
-    ("G21", "viewer shows the whole-model sculpture in 3D", g21), ("G22", "correlation controls for model size", g22),
+    ("G19", "whole-model terrain: log10 RMS per (layer, channel bin)", g19),
+    ("G20", "terrain is stable under quantization, separates models, keeps magnitude and outlier ridges", g20),
+    ("G21", "viewer shows the terrain in 3D, alone and side by side", g21), ("G22", "correlation controls for model size", g22),
     ("G23", "shape distance vs benchmark distance (Mantel)", g23),
 ]
 

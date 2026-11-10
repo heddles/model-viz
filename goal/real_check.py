@@ -9,7 +9,7 @@ not part of goal_check.py. The factory runs it once, only when goal_check.py is 
             With --fetch, the models in real_models.json are downloaded into DIR/<id>/ first.
 Per model it requires: listed by /api/models; /api/models/<id>/tensors has a row for every tensor
 with a real dtype name and finite statistics (no row may be an error or NaN); shape, fingerprint
-and sculpture answer 200; render.png of the first, middle and last tensor is a PNG that is not
+and terrain answer 200; render.png of the first, middle and last tensor is a PNG that is not
 blank; and the server's peak memory stays under --max-rss-gib (default 6) however large the file.
 Prints `REAL <id>: PASS|FAIL <reason>` per model, then `REAL: passed/total`. Exit 2 if a model
 could not be downloaded (no network): that is "not checked", never a pass.
@@ -83,7 +83,8 @@ def check_model(base: str, entry: dict, pid: int, max_rss: float) -> None:
     rget(base, f"/api/models/{mid}/shape")
     fp = rget(base, f"/api/models/{mid}/fingerprint")
     gc.need(isinstance(fp, dict) and fp, "empty fingerprint")
-    rget(base, f"/api/models/{mid}/sculpture")
+    t = rget(base, f"/api/models/{mid}/terrain")
+    gc.need(isinstance(t, dict) and t.get("heights") and all(math.isfinite(x) for row in t["heights"] for x in row), "terrain has no finite heights")
     twod = [r for r in rows if len(r["shape"]) >= 2]
     for r in (twod[0], twod[len(twod) // 2], twod[-1]):
         _, ctype, body = rget(base, f"/api/models/{mid}/render.png?tensor={urllib.request.quote(r['name'])}", raw=True)

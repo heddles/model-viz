@@ -52,7 +52,7 @@ def main() -> int:
     ap.add_argument("--size", default="1280x900", help="viewport WxH")
     ap.add_argument("--wait-ms", type=int, default=2000, help="extra settle time for WebGL")
     args = ap.parse_args()
-    paths = args.path or ["/view", "/view/s1"]
+    paths = args.path or (["/view"] if args.models_dir else ["/view", "/view/s1", "/view/fam_a", "/compare?a=fam_a&b=fam_b"])
     width, height = (int(v) for v in args.size.split("x"))
     try:
         from playwright.sync_api import sync_playwright
@@ -61,6 +61,9 @@ def main() -> int:
         return 2
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    ref = Path(__file__).resolve().parent / "reference" / "terrain.png"
+    if ref.exists():  # the target look, next to the screenshots, so they are judged against it
+        (out / "REFERENCE_terrain.png").write_bytes(ref.read_bytes())
     with tempfile.TemporaryDirectory() as tmp:
         models = Path(args.models_dir) if args.models_dir else Path(tmp)
         if not args.models_dir:
@@ -117,7 +120,7 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 proc.kill()
             log.close()
-    print(f"Now open the PNGs in {out} and judge them against GOAL.md 'What I mean'.")
+    print(f"Now open the PNGs in {out}, including REFERENCE_terrain.png, and judge the terrain against it and GOAL.md 'What I mean'.")
     return 0
 
 

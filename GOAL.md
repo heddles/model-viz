@@ -28,16 +28,39 @@ a measurement that can be trusted.
   must not give the same picture. Normalizing so that shapes are invariant to scale is a bug.
 - A tensor with 16k weights is not summarized by 256 points.
 
-**The whole model, all layers together**
-- One 3D body per model, the **sculpture**: layers stacked along the depth axis in order, and in
-  each layer the roles (q, k, v, o, gate, up, down, norms) as its parts. It is not a box with
-  dots in it.
-- Default mapping, to be refined by looking at it: radius is log RMS (absolute, never normalized
-  per model), color is kurtosis, and the surface texture is the per-channel norm profile, so
-  where a layer keeps its outliers changes how it looks.
-- Every model uses the same geometry rules, so two sculptures can sit side by side and differ
-  only because the weights differ. The mesh is bounded in size so a 70-layer model still loads.
-- The viewer shows the sculpture in 3D, rotatable, next to the per-tensor views.
+**The whole model, all layers together: a terrain**
+
+Open `goal/reference/terrain.png`. That is the target look: one continuous, rugged landscape,
+like a mountain range seen from above at an angle.
+
+- One model is one surface, a height field over a grid: depth runs through the layers in order
+  (first layer at the front), across runs over the model's hidden channels (the residual-stream
+  width that every layer reads from and writes to), and height is how large the weights touching
+  that channel in that layer are (log10 RMS, defined exactly under Contract, `terrain`).
+- Why this map: a channel that a model leans on is large in many layers, so it becomes a ridge
+  running front to back. Where the ridges sit, how rough the land is and where it steps up or
+  down differ between models and survive quantization. That is the fingerprint, made visible.
+- How it is drawn:
+  - one continuous mesh, one vertex per grid cell, each quad split into two triangles;
+  - flat-shaded facets (each triangle one color, lit so the slopes read), with thin light edge
+    lines between facets, as in the reference;
+  - one hue (default: the reference's magenta-purple), darker for higher ground, lighter for lower;
+  - white background, no axes, no grid, no legend inside the 3D view; a perspective camera above
+    and to one side at about 30 degrees, so the whole terrain fills the view; drag to rotate,
+    wheel to zoom;
+  - the footprint is the same square for every model, whatever its depth and width, so two
+    terrains can be compared side by side.
+- Height and magnitude: the drawn height is `E * (h - median(h))` with ONE constant `E` for every
+  model (never fitted per model), so a rough model looks rough and a smooth one looks smooth. The
+  absolute level is not thrown away: the page shows it as a number (median RMS), and the compare
+  view (`/compare?a=<id>&b=<id>`) draws both terrains on one shared absolute height axis, where a
+  model with all weights x10 stands one decade higher. Pick `E` once by looking at real models;
+  changing it later is a `needs-human` call.
+- Not this: no rings, tubes or stacked discs (the earlier "sculpture" looked like a Chinese
+  finger trap and every model looked the same), no point clouds or scattered dots, no box of
+  markers, no separate panel per layer, no colour rainbow. If a screenshot does not look like
+  the reference at a glance, it is not done, whatever the checks say.
+- The terrain replaces the sculpture. Remove `/api/models/<id>/sculpture` and its viewer code.
 
 **Fingerprint, not just statistics**
 - Per tensor: scale (RMS), tail weight (kurtosis, outlier fraction), spectral decay for 2-D
@@ -97,14 +120,15 @@ below. Each outcome has an id; the check prints one `PASS` or `FAIL` line per ou
 | G16 | safetensors F8_E4M3 and F8_E5M2 tensors are decoded correctly |
 | G17 | A per-tensor fingerprint with layer and role, the same for HF and GGUF names |
 | G18 | Distances between models: a quantized copy is near its original, an unrelated model is far, scaling the weights moves it |
-| G19 | A whole-model sculpture mesh with every layer, in order |
-| G20 | The sculpture is stable under quantization, differs between models, and shows magnitude |
-| G21 | The viewer shows the sculpture in 3D |
+| G19 | A whole-model terrain: log10 RMS per (layer, hidden-channel bin), exactly as defined |
+| G20 | The terrain is stable under quantization, separates models, keeps magnitude and outlier ridges |
+| G21 | The viewer shows the terrain in 3D, on its own and two side by side |
 | G22 | Correlations report p, q and the partial correlation controlling for model size |
 | G23 | Shape distance is tested against benchmark distance (Mantel) |
 
 Build in this order: G15-G16, then G17-G18, then G19-G21, then G22-G23. Each step consumes the
-one before it: the sculpture is made from the fingerprint, and the analysis from both.
+one before it: the terrain and the fingerprint read the same per-channel norms, and the analysis
+uses both.
 
 ## Contract
 
@@ -125,7 +149,8 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
 - `GET /api/models/<id>/render.png?tensor=<name>` -> `image/png` of that tensor's shape.
 - `GET /view` -> HTML page for browsing and viewing the models, linking to `GET /view/<id>`,
   a page per model with its tensors, their statistics and their renders (G12), the
-  interactive 3D view of a tensor (G13) and of the whole-model sculpture (G21).
+  interactive 3D view of a tensor (G13) and the model's terrain (G21). `/view` also links to
+  `GET /compare?a=<id>&b=<id>`, an HTML page with the two models' terrains side by side.
 - A **sharded checkpoint** is `<name>.safetensors.index.json` (the Hugging Face
   `{"weight_map": {tensor: shard file}}`) next to its `*-NNNNN-of-MMMMM.safetensors` shards.
   It is one model with id `<name>`; its tensors are in shard order, then file order within a
@@ -146,13 +171,23 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
 - `GET /api/analysis/distances` -> `{"models": [id, ...], "matrix": [[number, ...], ...],
   "metric": string}`: a symmetric matrix of finite distances over the fingerprints of all listed
   models, zero on the diagonal.
-- `GET /api/models/<id>/sculpture` -> `{"layers": int, "vertices": [[x, y, z], ...],
-  "faces": [[i, j, k], ...], "colors": [[r, g, b], ...], "layer_of_vertex": [int, ...]}`.
-  - `layers` is the number of distinct layer indices. `colors` are 0..1, one per vertex.
-    `layer_of_vertex` is the layer of each vertex, or `-1` for parts that belong to none.
-  - Layers rise along `+z` in layer order, each layer has at least 64 vertices, and a mesh has
-    at most 200000 vertices and 400000 faces. Deterministic. Two models with the same structure
-    give meshes with the same vertex count.
+- `GET /api/models/<id>/terrain` -> `{"version": int, "hidden": int, "bins": int,
+  "layers": [int, ...], "heights": [[number, ...], ...]}`: the whole-model terrain.
+  - Shapes are in PyTorch order, `[out, in]` (a GGUF tensor's stored dimensions reversed).
+  - `hidden` is the last dimension of the token embedding (role `embed`); without one, the most
+    common dimension among the tensors with two or more dimensions.
+  - `layers` lists the layer indices that have at least one counted tensor, ascending; `heights`
+    has one row per entry of `layers`, each with `bins` numbers. `bins = min(64, hidden)`, and
+    bin `b` holds the channels `floor(b * hidden / bins)` up to `floor((b + 1) * hidden / bins)`.
+  - Counted tensors: those with a layer index, two or more dimensions and at least one dimension
+    equal to `hidden`. Their hidden axis is axis 0 for roles `attn_o` and `ffn_down` (they write
+    to the residual stream), otherwise the last axis if it equals `hidden`, otherwise the first
+    axis that does. For each channel `c`, take all of the tensor's dequantized weights at index
+    `c` on that axis.
+  - `heights[i][b] = log10(max(sqrt(S / N), 1e-12))`, where over all counted tensors of layer
+    `layers[i]` and all channels in bin `b`, `S` is the sum of squared weights and `N` their count.
+  - Deterministic. Weights x10 raise every height by exactly 1. Streamed one tensor at a time,
+    so a model larger than RAM works; cache it like the fingerprint.
 - `GET /api/analysis/correlation` -> JSON list of `{"descriptor", "benchmark", "pearson",
   "spearman", "n", "p_value", "q_value", "partial_pearson"}`, one per (descriptor, benchmark)
   pair with at least 3 models having a score.
@@ -172,9 +207,11 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
 `goal_check.py` cannot judge whether a picture is good. `python3 goal/goal_check.py --gallery DIR`
 saves the renders and viewer HTML it fetched, and `python goal/look.py` loads the viewer in a
 headless browser (needs Playwright) and saves screenshots, plus any JavaScript errors. A change
-to `render`, the sculpture or the viewer is not done until someone has **opened** those images,
-with a screenshot in the pull request. When a criterion is a matter of taste, such as what the
-sculpture should look like, label the issue `needs-human` and stop; do not decide it.
+to `render`, the terrain or the viewer is not done until someone has **opened** those images
+next to `goal/reference/terrain.png`, with both in the pull request. Look at a real model too
+(`look.py --models-dir` on a real file, when one is available): synthetic models are tiny and
+always look rough. When a criterion is a matter of taste, such as choosing `E` or the hue,
+label the issue `needs-human` and stop; do not decide it.
 
 ## Not in `goal_check.py` (maintainer-run, still in scope)
 
@@ -187,7 +224,7 @@ test. They are still required:
 - **Real files.** The maintainer's Nemotron-3.5-Bolt Q4_K_M GGUF must read completely, with
   finite statistics for all 720 tensors. `python3 goal/real_check.py --python .venv/bin/python
   --fetch --dir /tmp/real` downloads the models listed in `goal/real_models.json` and checks
-  them (listing, every tensor, shape, fingerprint, sculpture, three renders, peak memory). It is
+  them (listing, every tensor, shape, fingerprint, terrain, three renders, peak memory). It is
   the factory's final check: the verifier asks for it only at `GOAL: N/N` with no defect seen, a
   `realcheck` step runs it in a sandbox, and the goal is not attained until it reports
   `REAL: n/n`. A failure there outranks every other gap. Nobody else runs it.
