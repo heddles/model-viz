@@ -14,7 +14,7 @@ from model_viz.fingerprint import _read, classify
 from model_viz.gguf_quant import STATS_CHUNK
 from model_viz.readers import read_values
 
-TERRAIN_VERSION = 3
+TERRAIN_VERSION = 4
 RIDGE_MIN = 0.15
 MAX_RIDGES = 5
 MAX_RIDGE_LAYERS = 3

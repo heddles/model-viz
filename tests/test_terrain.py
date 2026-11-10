@@ -347,7 +347,7 @@ def test_summary_shift_and_degenerate(tmp_path):
     assert flat["roughness"] == 0.0 and flat["ridges"] == [] and flat["steps"] == []
     write_st(tmp_path / "n.safetensors", [("foo.weight", np.ones((4, 4)))])
     assert "summary" not in T.model_terrain(tmp_path / "n.safetensors")
-    assert T.TERRAIN_VERSION == 3
+    assert T.TERRAIN_VERSION == 4
 
 
 # ---- norms (G28) ----
@@ -501,7 +501,7 @@ def test_ridge_roles_layers_cells(tmp_path):
     p = tmp_path / "m.safetensors"
     write_st(p, named)
     t = T.model_terrain(p)
-    assert T.TERRAIN_VERSION == 3
+    assert T.TERRAIN_VERSION == 4
     r = t["summary"]["ridges"][0]
     lo, hi = r["channels"]
     roles, layers = brute(named, 8, lo, hi)
