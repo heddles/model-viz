@@ -1170,3 +1170,15 @@ def test_render_dim_validated_first(rdim, monkeypatch):
     assert st == 400 and "4096" in b["error"]
     st, b, _ = req(rdim + "?width=99999999")
     assert st == 400 and b["error"] == "missing tensor parameter"
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "99999", "-1", ""])
+@pytest.mark.parametrize("dim", ["width", "height"])
+def test_render_repeated_invalid_dim_400(rcache, bad, dim):
+    d, url, calls, _ = rcache
+    write_st(d / "m.safetensors", [("w", W)])
+    u = url + "/api/models/m/render.png?tensor=w"
+    for q in (f"&{dim}=10&{dim}={bad}", f"&{dim}={bad}&{dim}=10"):
+        status, data, _ = req(u + q)
+        assert status == 400 and data == {"error": f"{dim} must be an integer from 1 to 4096"}
+    assert calls == []
