@@ -113,6 +113,7 @@
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, bufT); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(tv), gl.STATIC_DRAW);
       gl.bindBuffer(gl.ARRAY_BUFFER, bufL); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lv), gl.STATIC_DRAW);
+      S.grid = { L: L, B: B, y: y };
       S.tri = tv.length / 6; S.lines = lv.length / 6; S.yr = yr; S.draw();
     };
     S.draw = function () {
@@ -126,7 +127,8 @@
       gl.clearColor(1, 1, 1, 1);
       gl.enable(gl.DEPTH_TEST);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      gl.uniformMatrix4fv(uM, false, new Float32Array(mul(pr, mul(tr, rot))));
+      S.mvp = mul(pr, mul(tr, rot));
+      gl.uniformMatrix4fv(uM, false, new Float32Array(S.mvp));
       gl.uniform3f(uL, 0.3, 0.8, 0.5);
       gl.uniform2f(uY, S.yr[0], S.yr[1]);
       function pass(buf, mode, cnt, edge) {
@@ -143,18 +145,38 @@
       pass(bufL, gl.LINES, S.lines, 1);
     };
     function redraw() { if (!S.pending) { S.pending = true; requestAnimationFrame(S.draw); } }
-    var drag = null;
+    // Nearest grid vertex to a client point, as {i: layer index, j: bin}, or null.
+    S.pick = function (cx, cy) {
+      var g = S.grid, m = S.mvp;
+      if (!g || !m) return null;
+      var r = canvas.getBoundingClientRect();
+      if (!r.width || !r.height) return null;
+      var px = (cx - r.left) / r.width * 2 - 1, py = 1 - (cy - r.top) / r.height * 2;
+      var best = null, bd = 0.0036, i, j;
+      for (i = 0; i < g.L; i++) for (j = 0; j < g.B; j++) {
+        var x = (g.B > 1 ? j / (g.B - 1) : 0.5) - 0.5, z = (g.L > 1 ? i / (g.L - 1) : 0.5) - 0.5, y = g.y[i][j];
+        var w = m[3] * x + m[7] * y + m[11] * z + m[15];
+        if (w <= 0) continue;
+        var sx = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w, sy = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w;
+        var d = (sx - px) * (sx - px) + (sy - py) * (sy - py);
+        if (d < bd) { bd = d; best = { i: i, j: j }; }
+      }
+      return best;
+    };
+    var drag = null, moved = false;
     canvas.addEventListener("pointerdown", function (e) {
-      drag = { x: e.clientX, y: e.clientY };
+      drag = { x: e.clientX, y: e.clientY }; moved = false;
       if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
       canvas.style.cursor = "grabbing";
     });
     canvas.addEventListener("pointermove", function (e) {
       if (!drag) return;
+      moved = true;
       S.yaw += (e.clientX - drag.x) * 0.01;
       S.pitch = Math.max(0.087, Math.min(1.484, S.pitch + (e.clientY - drag.y) * 0.01));
       drag = { x: e.clientX, y: e.clientY }; redraw();
     });
+    S.wasDrag = function () { return moved; };
     function up() { drag = null; canvas.style.cursor = "grab"; }
     canvas.addEventListener("pointerup", up);
     canvas.addEventListener("pointercancel", up);
@@ -219,12 +241,53 @@
   });
   var solo = canvases.filter(function (c) { return !c.getAttribute("data-group"); });
 
+  // Hover: top tensor and role of the cell under the cursor, from <terrain url>/cell
+  // (i.e. /api/models/<id>/terrain/cell). Debounced and cached per cell; click opens /view/<id>?layer=<n>.
+  function hover(item, S, idle) {
+    var c = item.c, url = c.getAttribute("data-terrain-url") || "", model = c.getAttribute("data-model");
+    if (!/\/terrain$/.test(url)) return;
+    var cache = {}, timer = null, seq = 0;
+    function cell(layer, bin) {
+      var k = layer + "," + bin;
+      if (!cache[k]) {
+        cache[k] = fetch(url + "/cell?layer=" + layer + "&bin=" + bin).then(function (r) {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        });
+        cache[k].catch(function () { delete cache[k]; });
+      }
+      return cache[k];
+    }
+    c.addEventListener("mousemove", function (e) {
+      var cx = e.clientX, cy = e.clientY;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(function () {
+        var p = S.pick(cx, cy), my = ++seq;
+        if (!p) { item.say(idle); return; }
+        var layer = item.d.layers[p.i];
+        cell(layer, p.j).then(function (d) {
+          if (my !== seq || !d.tensors || !d.tensors.length) return;
+          var t = d.tensors[0];
+          item.say("layer " + d.layer + ", ch " + d.channels[0] + "-" + d.channels[1] + ": " + t.name +
+                   " (" + t.role + ", " + Math.round(t.share * 100) + "%)");
+        }).catch(function () {});
+      }, 120);
+    });
+    c.addEventListener("mouseleave", function () { if (timer) clearTimeout(timer); seq++; item.say(idle); });
+    c.addEventListener("click", function (e) {
+      if (S.wasDrag() || !model) return;
+      var p = S.pick(e.clientX, e.clientY);
+      if (p) window.location.href = "/view/" + encodeURIComponent(model) + "?layer=" + item.d.layers[p.i];
+    });
+  }
   function show(item, base, yr) {
     var S = Scene(item.c, item.say);
     if (!S) return;
     S.setMesh(item.d.layers.length, item.d.bins, item.d.heights, base, yr);
     var m = "Median RMS: " + fmt(Math.pow(10, item.med));
-    item.say(typeof item.d.note === "string" && item.d.note ? item.d.note + " " + m : m);
+    var idle = typeof item.d.note === "string" && item.d.note ? item.d.note + " " + m : m;
+    item.say(idle);
+    hover(item, S, idle);
   }
   function range(items, base) {
     var lo = Infinity, hi = -Infinity;

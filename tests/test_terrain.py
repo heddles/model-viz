@@ -91,7 +91,7 @@ def test_hf_and_http(srv):
     write_st(d / "m.safetensors", t)
     st, body = get(base + "m/terrain")
     assert st == 200 and set(body) == {"version", "hidden", "bins", "layers", "heights", "summary"}
-    assert body["version"] == 2
+    assert body["version"] == 3
     assert set(body["summary"]) == {"median", "roughness", "depth_trend", "ridges", "steps"}
     assert body["summary"] == T.terrain_summary(body["heights"], body["layers"], body["hidden"])
     assert body["layers"] == [0, 1]
@@ -346,4 +346,63 @@ def test_summary_shift_and_degenerate(tmp_path):
     assert flat["roughness"] == 0.0 and flat["ridges"] == [] and flat["steps"] == []
     write_st(tmp_path / "n.safetensors", [("foo.weight", np.ones((4, 4)))])
     assert "summary" not in T.model_terrain(tmp_path / "n.safetensors")
-    assert T.TERRAIN_VERSION == 2
+    assert T.TERRAIN_VERSION == 3
+
+
+def ridge_model(hidden=8, layers=3, ch=3):
+    named = hf(hidden=hidden, layers=layers)
+    out = []
+    for n, a in named:
+        if "down_proj" in n:
+            a = a.copy()
+            a[ch, :] *= 1000.0  # ffn_down hidden axis is 0
+        out.append((n, a))
+    return out
+
+
+def brute(named, hidden, lo, hi):
+    roles, layers = {}, {}
+    for n, a in named:
+        L, role = classify(n)
+        if L is None or a.ndim < 2 or hidden not in a.shape:
+            continue
+        ax = 0 if role in ("attn_o", "ffn_down") else a.ndim - 1
+        if a.shape[ax] != hidden:
+            continue
+        sq = np.moveaxis(a.astype(np.float32).astype(float) ** 2, ax, 0).reshape(hidden, -1).sum(1)[lo:hi].sum()
+        roles[role] = roles.get(role, 0) + sq
+        layers[L] = layers.get(L, 0) + sq
+    return roles, layers
+
+
+def test_ridge_roles_layers_cells(tmp_path):
+    named = ridge_model()
+    p = tmp_path / "m.safetensors"
+    write_st(p, named)
+    t = T.model_terrain(p)
+    assert T.TERRAIN_VERSION == 3
+    r = t["summary"]["ridges"][0]
+    lo, hi = r["channels"]
+    roles, layers = brute(named, 8, lo, hi)
+    tot = sum(roles.values())
+    assert set(r["roles"]) == {k for k, v in roles.items() if v > 0}
+    assert sum(r["roles"].values()) == pytest.approx(1)
+    for k, v in roles.items():
+        assert r["roles"][k] == pytest.approx(v / tot, rel=1e-4)
+    assert r["roles"]["ffn_down"] > 0.8
+    exp = sorted(layers, key=lambda L: (-layers[L], L))[:3]
+    assert r["layers"] == exp and len(r["layers"]) <= 3
+    cells = t.pop("_cells")
+    d = T.cell_detail(cells, t, 0, 3)
+    assert d["channels"] == [3, 4] and d["tensors"][0]["role"] == "ffn_down"
+    assert sum(x["share"] for x in d["tensors"]) == pytest.approx(1)
+    assert [x["share"] for x in d["tensors"]] == sorted((x["share"] for x in d["tensors"]), reverse=True)
+    assert T.cell_detail(cells, t, 99, 0) is None
+    assert T.cell_detail(cells, t, 0, 8) is None and T.cell_detail(cells, t, 0, -1) is None
+
+
+def test_cell_detail_zero_total():
+    t = {"layers": [0], "bins": 2, "hidden": 4, "heights": [[0.0, 0.0]]}
+    c = {"rows": {"0": [{"name": "a", "role": "attn_q", "bins": [0, 0]}, {"name": "b", "role": "ffn_up", "bins": [0, 0]}]}}
+    d = T.cell_detail(c, t, 0, 1)
+    assert [x["share"] for x in d["tensors"]] == [0.5, 0.5]
