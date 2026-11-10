@@ -330,15 +330,10 @@ def mantel_test(dx: np.ndarray, dy: np.ndarray, permutations: int = MANTEL_PERMU
     return float(r), (1 + count) / (1 + permutations)
 
 
-def _mantel_empty(reason: str) -> dict:
-    return {"benchmark": None, "r": None, "p_value": None, "permutations": 0, "n": 0,
-            "n_models": 0, "unreliable": True, "metric": MANTEL_METRIC, "reason": reason}
+MANTEL_MIN_MODELS = 4
 
 
-def mantel_rows(models: Iterable[Path], benchmarks: dict[str, dict[str, float]],
-                reason: str | None = None) -> list[dict]:
-    if reason:
-        return [_mantel_empty(reason)]
+def mantel_rows(models: Iterable[Path], benchmarks: dict[str, dict[str, float]]) -> list[dict]:
     ids = ids_for_paths(sorted(models, key=lambda q: q.name))
     vecs: dict[str, np.ndarray] = {}
     for stem, p in ids.items():
@@ -354,27 +349,24 @@ def mantel_rows(models: Iterable[Path], benchmarks: dict[str, dict[str, float]],
             continue
         vecs[stem] = v
     names = sorted({b for s in vecs for b in benchmarks[s]})
-    if not names:
-        return [_mantel_empty("no benchmark scores for readable models")]
     rows = []
     for b in names:
         stems = sorted(s for s in vecs if b in benchmarks[s])
         k = len(stems)
+        if k < MANTEL_MIN_MODELS:
+            continue
         row = {"benchmark": b, "r": None, "p_value": None, "permutations": 0, "n": k,
                "n_models": k, "unreliable": True, "metric": MANTEL_METRIC, "reason": None}
-        if k < 3:
-            row["reason"] = "fewer than 3 models with a score for this benchmark"
+        V = np.stack([vecs[s] for s in stems])
+        y = np.array([benchmarks[s][b] for s in stems], float)
+        dx = np.linalg.norm(V[:, None] - V[None], axis=2)
+        dy = np.abs(y[:, None] - y[None])
+        r, p = mantel_test(dx, dy)
+        row["permutations"] = MANTEL_PERMUTATIONS
+        row["unreliable"] = k < 10
+        if r is None:
+            row["reason"] = "constant distances"
         else:
-            V = np.stack([vecs[s] for s in stems])
-            y = np.array([benchmarks[s][b] for s in stems], float)
-            dx = np.linalg.norm(V[:, None] - V[None], axis=2)
-            dy = np.abs(y[:, None] - y[None])
-            r, p = mantel_test(dx, dy)
-            row["permutations"] = MANTEL_PERMUTATIONS
-            row["unreliable"] = k < 10
-            if r is None:
-                row["reason"] = "constant distances"
-            else:
-                row["r"], row["p_value"] = r, p
+            row["r"], row["p_value"] = r, p
         rows.append(row)
     return rows

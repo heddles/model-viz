@@ -454,8 +454,9 @@ def test_mantel_rows_uncorrelated(tmp_path):
 
 def test_mantel_few_and_constant_and_only_scored(tmp_path):
     bench = _mk_models(tmp_path, 5, [1.0, 2.0, None, None, None])
-    row = mantel_rows(_paths(tmp_path), bench)[0]
-    assert row["n_models"] == 2 and row["r"] is None and row["p_value"] is None and row["reason"]
+    assert mantel_rows(_paths(tmp_path), bench) == []
+    bench = _mk_models(tmp_path, 5, [1.0, 2.0, 3.0, None, None])
+    assert mantel_rows(_paths(tmp_path), bench) == []
     bench = _mk_models(tmp_path, 5, [1.0, 1.0, 1.0, 2.0, None])
     assert mantel_rows(_paths(tmp_path), bench)[0]["n_models"] == 4
     bench = _mk_models(tmp_path, 5, [3.0] * 5)

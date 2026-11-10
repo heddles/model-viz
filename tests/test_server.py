@@ -863,14 +863,11 @@ def test_mantel_endpoint(tmp_path):
         # missing, then invalid
         (tmp_path / "benchmarks.json").unlink()
         st, body, _ = get()
-        row = json.loads(body)
-        assert st == 200 and len(row) == 1
-        assert row[0]["benchmark"] is None and row[0]["n_models"] == 0 and row[0]["reason"]
-        assert row[0]["r"] is None and row[0]["p_value"] is None
+        assert st == 200 and json.loads(body) == []
         (tmp_path / "benchmarks.json").write_text("[")
         st, body, h = get()
         assert st == 200 and h["X-Benchmarks-Warning"]
-        assert json.loads(body)[0]["benchmark"] is None
+        assert json.loads(body) == []
     finally:
         srv.shutdown()
         srv.server_close()
