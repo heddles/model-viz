@@ -23,6 +23,7 @@ class TerrainJobs:
         self.disk = disk
         self.mem = mem  # TerrainCache
         self.heavy = heavy
+        self.cells_mem: dict = {}
         self._lock = threading.Lock()
         self._progress: dict = {}
         self._errors: set = set()
@@ -58,7 +59,7 @@ class TerrainJobs:
 
         def compute():
             hit = self.disk.get("terrain", key)
-            if isinstance(hit, dict):
+            if isinstance(hit, dict) and isinstance(self.disk.get("terrain_cells", key), dict):
                 return hit
             with self._lock:
                 self._progress[key] = [0, _header_total(path) or 0]
@@ -75,7 +76,11 @@ class TerrainJobs:
                         t = self.compute(path, progress=progress)
                 else:
                     t = self.compute(path, progress=progress)
+                cells = t.pop("_cells", None)
                 self.disk.put("terrain", key, t)
+                if cells:
+                    self.disk.put("terrain_cells", key, cells)
+                    self._remember(key, cells)
                 return t
             except BaseException:
                 with self._lock:
@@ -87,3 +92,23 @@ class TerrainJobs:
         finally:
             with self._lock:
                 self._progress.pop(key, None)
+
+    def cells(self, key, path) -> dict | None:
+        """Per-cell tensor sums; never rereads the model when they are cached."""
+        for _ in range(2):
+            c = self.cells_mem.get(key)
+            if isinstance(c, dict):
+                return c
+            c = self.disk.get("terrain_cells", key)
+            if isinstance(c, dict):
+                self._remember(key, c)
+                return c
+            self.get(key, path)
+        return None
+
+    def _remember(self, key, cells) -> None:
+        with self._lock:
+            self.cells_mem.pop(key, None)
+            self.cells_mem[key] = cells
+            while len(self.cells_mem) > 8:
+                self.cells_mem.pop(next(iter(self.cells_mem)))

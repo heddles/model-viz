@@ -11,9 +11,10 @@ from model_viz.fingerprint import _read, classify
 from model_viz.gguf_quant import STATS_CHUNK
 from model_viz.readers import read_values
 
-TERRAIN_VERSION = 2
+TERRAIN_VERSION = 3
 RIDGE_MIN = 0.15
 MAX_RIDGES = 5
+MAX_RIDGE_LAYERS = 3
 STEP_MIN = 0.1
 STEP_RATIO = 3.0
 MAX_STEPS = 3
@@ -82,7 +83,7 @@ def counted_tensors(headers, hidden: int | None = None) -> list[str]:
     return [n for n, s in pairs if _counted(n, s, hid)]
 
 
-def terrain_summary(heights, layers, hidden: int) -> dict:
+def terrain_summary(heights, layers, hidden: int, layer_bins=None, role_bins=None) -> dict:
     neutral = {"median": 0.0, "roughness": 0.0, "depth_trend": 0.0, "ridges": [], "steps": []}
     h = np.asarray(heights, float)
     if h.ndim != 2 or h.size == 0 or not np.isfinite(h).all():
@@ -104,8 +105,18 @@ def terrain_summary(heights, layers, hidden: int) -> dict:
             a = b
             while b + 1 < B and e[b + 1] >= RIDGE_MIN:
                 b += 1
-            ridges.append({"bins": [a, b], "channels": [a * hidden // B, (b + 1) * hidden // B],
-                           "height": float(e[a:b + 1].max())})
+            ridge = {"bins": [a, b], "channels": [a * hidden // B, (b + 1) * hidden // B],
+                     "height": float(e[a:b + 1].max())}
+            if layer_bins is not None and role_bins is not None:
+                # Ridge channels are bin-aligned, so bin sums equal the full channel sums.
+                sr = {r: float(v[a:b + 1].sum()) for r, v in role_bins.items()}
+                sr = {r: v for r, v in sr.items() if v > 0}
+                tot = sum(sr.values())
+                ridge["roles"] = {r: v / tot for r, v in sorted(sr.items())} if tot > 0 else {}
+                ls = np.asarray(layer_bins, float)[:, a:b + 1].sum(1)
+                order = np.argsort(-ls, kind="stable")[:MAX_RIDGE_LAYERS]
+                ridge["layers"] = [int(layers[i]) for i in order if ls[i] > 0]
+            ridges.append(ridge)
         b += 1
     ridges.sort(key=lambda r: -r["height"])
     steps = []
@@ -131,6 +142,7 @@ def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int],
     bins = min(MAX_BINS, hidden)
     edges = bin_edges(hidden, bins)
     sums: dict[int, np.ndarray] = {}
+    cells: dict[int, list[tuple[str, str, np.ndarray]]] = {}
     counts: dict[int, int] = {}
     total = len(counted_tensors(shapes, hidden))
     done = 0
@@ -146,6 +158,7 @@ def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int],
         axis = hidden_axis(role, shape, hidden)
         s = channel_sumsq(values, shape, axis, chunk)
         sums[layer] = sums.get(layer, 0) + s
+        cells.setdefault(layer, []).append((name, role, np.add.reduceat(s, edges[:-1])))
         counts[layer] = counts.get(layer, 0) + int(values.size) // hidden
         del values
         done += 1
@@ -166,8 +179,35 @@ def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int],
     out = {"version": TERRAIN_VERSION, "hidden": hidden, "bins": bins,
            "layers": [int(L) for L in layers], "heights": heights}
     # Degenerate payloads (no hidden / no layers) deliberately omit "summary".
-    out["summary"] = terrain_summary(heights, out["layers"], hidden)
+    layer_bins = np.array([np.add.reduceat(sums[L], edges[:-1]) for L in layers])
+    role_bins: dict[str, np.ndarray] = {}
+    for L in layers:
+        for _, role, bs in cells[L]:
+            role_bins[role] = role_bins.get(role, 0) + bs
+    out["summary"] = terrain_summary(heights, out["layers"], hidden, layer_bins, role_bins)
+    out["_cells"] = {"layers": out["layers"],
+                     "rows": {str(L): [{"name": n, "role": r, "bins": [float(v) for v in bs]}
+                                       for n, r, bs in cells[L]] for L in layers}}
     flat = [v for row in heights for v in row]
     if len(flat) > 1 and all(np.isfinite(flat)) and len(set(flat)) == 1:
         out["note"] = NOTE_FLAT
     return out
+
+
+def cell_detail(cells: dict, terrain: dict, layer: int, bin: int) -> dict | None:
+    """Per-tensor shares of one (layer, bin) cell, or None for an unknown cell."""
+    layers = terrain.get("layers") or []
+    B = terrain.get("bins") or 0
+    if layer not in layers or not 0 <= bin < B:
+        return None
+    rows = (cells.get("rows") or {}).get(str(layer))
+    if not rows:
+        return None
+    edges = bin_edges(int(terrain["hidden"]), int(B))
+    vals = [float(r["bins"][bin]) for r in rows]
+    tot = sum(vals)
+    shares = [v / tot for v in vals] if tot > 0 else [1 / len(rows)] * len(rows)
+    tensors = [{"name": r["name"], "role": r["role"], "share": sh} for r, sh in zip(rows, shares)]
+    tensors.sort(key=lambda t: (-t["share"], t["name"]))
+    return {"layer": layer, "bin": bin, "channels": [int(edges[bin]), int(edges[bin + 1])],
+            "height": terrain["heights"][layers.index(layer)][bin], "tensors": tensors}
