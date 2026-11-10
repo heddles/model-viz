@@ -32,7 +32,8 @@ from model_viz.readers import (
     tensor_headers,
     tensor_names,
 )
-from model_viz.viewer import render_compare, render_error_page, render_index, render_model
+from model_viz.guide import guide_example
+from model_viz.viewer import render_guide, render_compare, render_error_page, render_index, render_model
 
 
 def list_models(models_dir: Path) -> list[Path]:
@@ -301,6 +302,14 @@ def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, HtmlBody(render_index(view_entries(handler.server.models_dir)))
 
 
+def h_guide(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    return 200, HtmlBody(render_guide())
+
+
+def h_guide_example(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    return 200, guide_example(m.group(1))
+
+
 def h_compare(handler: "Handler", m: re.Match) -> tuple[int, object]:
     q = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
     ids = {}
@@ -478,6 +487,8 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/tensors$"), h_tensors),
     ("GET", re.compile(r"^/$"), h_root),
     ("GET", re.compile(r"^/view$"), h_view),
+    ("GET", re.compile(r"^/guide$"), h_guide),
+    ("GET", re.compile(r"^/guide/examples/(smooth|ridge|step)\.json$"), h_guide_example),
     ("GET", re.compile(r"^/compare$"), h_compare),
     ("GET", re.compile(r"^/view/([^/]+)$"), h_view_model),
     ("GET", re.compile(r"^/api/models/([^/]+)/shape$"), h_shape),
@@ -546,7 +557,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 allowed.append(method)
             if self.command in ("GET", "HEAD") and path.startswith("/view/"):
-                self._send_html(404, f"<p>Not found: {html.escape(unquote(path))}</p>")
+                self._send_html(404, render_error_page("Not found", unquote(path)))
                 return
             if allowed:
                 raise ApiError(405, "method not allowed")

@@ -1208,3 +1208,52 @@ def test_render_dim_repeated_valid(rdim, param):
     st2, rep, h2 = raw(f"{rdim}?tensor=w&{param}=256&{param}=256")
     assert st == st2 == 200 and h2.get_content_type() == "image/png"
     assert _ihdr(single) == _ihdr(rep)
+
+
+# --- /guide ---
+import re as _re
+
+from model_viz.guide import guide_example
+
+
+def test_guide_page(base):
+    st, b, h = raw(base + "/guide")
+    assert st == 200 and h["Content-Type"].startswith("text/html")
+    t = b.decode().lower()
+    for w in ["tensor", "dequantized", "layer", "channel", "log10", "rms", "ridge", "rough", "slope",
+              "step", "level", "purpose", "quantiz", "not a measure of capability or accuracy",
+              "shape predicts ability is an open question, unreliable below 10 models"]:
+        assert w in t, w
+    assert t.count("<figcaption>") >= 3
+    urls = _re.findall(r'<canvas class="terrain-gl"[^>]*data-terrain-url="([^"]+)"', t)
+    assert len(urls) >= 3
+    for u in urls:
+        st, d, _ = req(base + u)
+        assert st == 200 and len(d["heights"]) == len(d["layers"])
+        assert all(len(r) == d["bins"] and all(math.isfinite(x) for x in r) for r in d["heights"])
+    assert req(base + "/guide/examples/nope.json")[0] == 404
+
+
+def test_guide_example_summaries():
+    s = {n: guide_example(n)["summary"] for n in ("smooth", "ridge", "step")}
+    assert len(s["ridge"]["ridges"]) == 1 and not s["ridge"]["steps"]
+    assert len(s["step"]["steps"]) == 1 and not s["step"]["ridges"]
+    assert not s["smooth"]["ridges"] and not s["smooth"]["steps"]
+
+
+@pytest.mark.parametrize("path", ["/view", "/view/good", "/view/nope", "/view/bad", "/view/a/b",
+                                  "/compare?a=good&b=good", "/compare?a=nope&b=good"])
+def test_guide_link_everywhere(base, path):
+    _, b, _ = raw(base + path)
+    assert b'href="/guide"' in b
+
+
+def test_guide_link_empty_dir(tmp_path):
+    srv = make_server(tmp_path, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        _, b, _ = raw(f"http://127.0.0.1:{srv.server_address[1]}/view")
+        assert b'href="/guide"' in b
+    finally:
+        srv.shutdown(); srv.server_close(); t.join(5)
