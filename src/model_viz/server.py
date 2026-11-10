@@ -20,7 +20,7 @@ from model_viz.render import SIZE, render_png
 from model_viz.fingerprint import classify, model_distances, model_fingerprint
 from model_viz.diskcache import DiskCache, default_cache_dir, finite
 from model_viz.jobs import TerrainJobs
-from model_viz.terrain import model_terrain, terrain_diff
+from model_viz.terrain import cell_detail, model_terrain, terrain_diff
 from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, ids_for_paths, mantel_rows, read_benchmarks
 from model_viz.readers import (
@@ -409,6 +409,28 @@ def h_terrain_diff(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, {"a": ids[0], "b": ids[1], **terrain_diff(ta, tb)}
 
 
+def h_terrain_cell(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+    q = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
+    vals = []
+    for name in ("layer", "bin"):
+        v = q.get(name, [""])[0]
+        if not re.fullmatch(r"[0-9]{1,9}", v):
+            raise ApiError(404, f"unknown {name}")
+        vals.append(int(v))
+    try:
+        key = (str(path.resolve()), path_signature(path))
+        jobs = handler.server.jobs
+        t = jobs.get(key, path)
+        cells = jobs.cells(key, path)
+    except (ValueError, OSError) as exc:
+        raise ApiError(422, f"cannot read model: {exc}") from exc
+    out = cell_detail(cells, t, vals[0], vals[1]) if cells else None
+    if out is None:
+        raise ApiError(404, "unknown cell")
+    return 200, out
+
+
 def h_terrain_status(handler: "Handler", m: re.Match) -> tuple[int, object]:
     path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
     try:
@@ -561,6 +583,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/fingerprint$"), h_fingerprint),
     ("GET", re.compile(r"^/api/models/([^/]+)/terrain$"), h_terrain),
     ("GET", re.compile(r"^/api/models/([^/]+)/terrain/status$"), h_terrain_status),
+    ("GET", re.compile(r"^/api/models/([^/]+)/terrain/cell$"), h_terrain_cell),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
