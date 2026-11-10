@@ -240,4 +240,36 @@ def test_no_note_with_layers(tmp_path):
     write_st(p, [("blk.0.attn_q.weight", np.ones((4, 4), dtype=np.float32)),
                  ("token_embd.weight", np.ones((8, 4), dtype=np.float32))])
     d = T.model_terrain(p)
-    assert d["layers"] == [0] and "note" not in d
+    assert d["layers"] == [0] and d.get("note") == T.NOTE_FLAT  # constant ones: flat, not "no layers"
+
+
+def test_flat_note(srv, tmp_path):
+    for name, scale in (("z", 0), ("c", 1)):
+        t = hf(scale=0)
+        if scale:
+            t = [(n, np.full(v.shape, 0.5)) for n, v in t]
+        write_st(tmp_path / f"{name}.safetensors", t)
+        out = T.model_terrain(tmp_path / f"{name}.safetensors")
+        assert out["note"] == T.NOTE_FLAT and "constant" in out["note"]
+    d, base, _ = srv
+    write_st(d / "f.safetensors", hf(scale=0))
+    st, body = get(base + "f/terrain")
+    assert st == 200 and body["note"] == T.NOTE_FLAT
+
+
+def test_varying_has_no_note(tmp_path):
+    write_st(tmp_path / "a.safetensors", hf())
+    assert "note" not in T.model_terrain(tmp_path / "a.safetensors")
+
+
+def test_no_flat_note_single_cell(tmp_path):
+    p = tmp_path / "s.safetensors"
+    write_st(p, hf(layers=1, hidden=1))
+    d = T.model_terrain(p)
+    assert d["bins"] == 1 and len(d["layers"]) == 1 and "note" not in d
+
+
+def test_flat_note_mentions_nonfinite(tmp_path):
+    p = tmp_path / "n.safetensors"
+    write_st(p, hf(scale=np.nan))
+    assert "non-finite" in T.model_terrain(p)["note"]
