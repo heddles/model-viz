@@ -58,7 +58,12 @@ def render_compare(a_id: str, b_id: str) -> str:
         '<div class="compare">\n'
         + _terrain_canvas(a_id, "terrain-a", a_id, "cmp") + "\n"
         + _terrain_canvas(b_id, "terrain-b", b_id, "cmp")
-        + "\n</div>\n<p>Shared absolute height axis: both terrains use the same offset and scale, "
+        + "\n</div>\n"
+        + '<section id="terrain-diff" data-diff-url="'
+        + e("/api/analysis/terrain-diff?a=" + quote(a_id, safe="") + "&b=" + quote(b_id, safe=""), quote=True)
+        + '">\n<h2>Where they differ</h2>\n<p class="diff-status" role="status">Loading difference...</p>\n'
+        '<div class="diff-map"></div>\n<p class="diff-summary"></p>\n<ol class="diff-top"></ol>\n</section>\n'
+        "<p>Shared absolute height axis: both terrains use the same offset and scale, "
         "so a model with larger RMS sits higher.</p>\n"
         '<noscript>Enable JavaScript for the terrains.</noscript>\n'
         '<script src="/static/terrain.js" defer></script>'
