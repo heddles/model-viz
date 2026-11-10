@@ -153,8 +153,54 @@ class StatsCache:
             return len(self._d)
 
 
+class _Flight:
+    """In-flight computation shared by concurrent requests for one key."""
+
+    __slots__ = ("event", "value", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.value = None
+        self.error = None
+
+
 class TerrainCache(StatsCache):
-    """LRU of terrain payloads keyed by (resolved path, signature)."""
+    """LRU of terrain payloads keyed by (resolved path, signature), with single-flight compute."""
+
+    def __init__(self, maxsize: int = STATS_CACHE_SIZE) -> None:
+        super().__init__(maxsize)
+        self._flights: dict = {}
+
+    def get_or_compute(self, key, compute: Callable[[], object]):
+        hit = self.get(key)
+        if hit is not None:
+            return hit
+        with self._lock:
+            hit = self._d.get(key)
+            if hit is not None:
+                self._d.move_to_end(key)
+                return hit
+            fl = self._flights.get(key)
+            leader = fl is None
+            if leader:
+                fl = self._flights[key] = _Flight()
+        if not leader:
+            fl.event.wait()
+            if fl.error is not None:
+                raise fl.error
+            return fl.value
+        try:
+            v = compute()
+            self.put(key, v)
+            fl.value = v
+            return v
+        except BaseException as e:
+            fl.error = e
+            raise
+        finally:
+            with self._lock:
+                self._flights.pop(key, None)
+            fl.event.set()
 
 
 RENDER_CACHE_MAX = 32
@@ -252,10 +298,7 @@ def h_terrain(handler: "Handler", m: re.Match) -> tuple[int, object]:
     cache = handler.server.terrain_cache
     try:
         key = (str(path.resolve()), path_signature(path))
-        t = cache.get(key)
-        if t is None:
-            t = model_terrain(path)
-            cache.put(key, t)
+        t = cache.get_or_compute(key, lambda: model_terrain(path))
     except (ValueError, OSError) as exc:
         raise ApiError(422, f"cannot read model: {exc}") from exc
     return 200, t
@@ -469,8 +512,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class _Server(ThreadingHTTPServer):
+    request_queue_size = 128  # default 5 drops SYNs under bursts, adding ~1s retries
+
+
 def make_server(models_dir: Path, port: int = 0) -> ThreadingHTTPServer:
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv = _Server(("127.0.0.1", port), Handler)
     srv.models_dir = Path(models_dir)
     srv.stats_cache = StatsCache()
     srv.terrain_cache = TerrainCache()
