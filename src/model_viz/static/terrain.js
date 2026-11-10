@@ -1,0 +1,174 @@
+(function () {
+  "use strict";
+  // E: world units per decade of RMS. ONE constant, never fitted per model.
+  // Changing E is a needs-human call.
+  var E = 0.25;
+  var canvases = Array.prototype.slice.call(document.querySelectorAll("canvas.terrain-gl"));
+  if (!canvases.length) return;
+
+  function statusOf(c) {
+    var f = c.parentNode, s = f && f.querySelector(".terrain-status");
+    return function (t) { if (s) s.textContent = t; };
+  }
+  function median(h) {
+    var a = h.slice().sort(function (x, y) { return x - y; }), n = a.length;
+    return n % 2 ? a[(n - 1) / 2] : (a[n / 2 - 1] + a[n / 2]) / 2;
+  }
+  function fmt(x) { return Number(x).toPrecision(4); }
+
+  var VS = "attribute vec3 p;attribute vec3 n;uniform mat4 m;uniform vec3 lt;uniform vec2 yr;" +
+    "varying float v;void main(){float d=max(dot(n,lt),0.0);float t=clamp((p.y-yr.x)/yr.y,0.0,1.0);" +
+    "v=(0.35+0.5*d)*(1.0-0.3*t);gl_Position=m*vec4(p,1.0);}";
+  var FS = "precision mediump float;varying float v;uniform float edge;" +
+    "void main(){if(edge>0.5){gl_FragColor=vec4(0.86,0.8,0.93,1.0);return;}" +
+    "float l=clamp(v,0.0,1.0);gl_FragColor=vec4(hsl(285.0/360.0,0.55,l),1.0);}";
+  FS = FS.replace("void main", "float hue(float p,float q,float t){if(t<0.0)t+=1.0;if(t>1.0)t-=1.0;" +
+    "if(t<1.0/6.0)return p+(q-p)*6.0*t;if(t<0.5)return q;if(t<2.0/3.0)return p+(q-p)*(2.0/3.0-t)*6.0;return p;}" +
+    "vec3 hsl(float h,float s,float l){float q=l<0.5?l*(1.0+s):l+s-l*s;float p=2.0*l-q;" +
+    "return vec3(hue(p,q,h+1.0/3.0),hue(p,q,h),hue(p,q,h-1.0/3.0));}\nvoid main");
+
+  function mul(a, b) {
+    var o = new Array(16), i, j, k;
+    for (i = 0; i < 4; i++) for (j = 0; j < 4; j++) {
+      var s = 0; for (k = 0; k < 4; k++) s += a[k * 4 + j] * b[i * 4 + k]; o[i * 4 + j] = s;
+    }
+    return o;
+  }
+
+  function Scene(canvas, say) {
+    var gl = canvas.getContext("webgl") || canvas.getContext("experimental-webgl");
+    if (!gl) { say("WebGL is not available."); return null; }
+    function sh(t, s) { var o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); return o; }
+    var prog = gl.createProgram();
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
+    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { say("Could not initialise WebGL shaders."); return null; }
+    gl.useProgram(prog);
+    var S = { gl: gl, yaw: 0.6, pitch: 0.52, dist: 2.2, tri: 0, lines: 0, pending: false };
+    var lp = gl.getAttribLocation(prog, "p"), ln = gl.getAttribLocation(prog, "n");
+    var uM = gl.getUniformLocation(prog, "m"), uL = gl.getUniformLocation(prog, "lt");
+    var uY = gl.getUniformLocation(prog, "yr"), uE = gl.getUniformLocation(prog, "edge");
+    var bufT = gl.createBuffer(), bufL = gl.createBuffer();
+    S.yr = [0, 1];
+    S.setMesh = function (layers, bins, heights, base, yr) {
+      var L = layers, B = bins, y = [], i, j;
+      for (i = 0; i < L; i++) { y.push([]); for (j = 0; j < B; j++) y[i].push(E * (heights[i][j] - base)); }
+      function P(i, j) {
+        return [(B > 1 ? j / (B - 1) : 0.5) - 0.5, y[i][j], (L > 1 ? i / (L - 1) : 0.5) - 0.5];
+      }
+      var tv = [], lv = [], a, b, c, d, n;
+      function tri(p, q, r) {
+        var u = [q[0] - p[0], q[1] - p[1], q[2] - p[2]], w = [r[0] - p[0], r[1] - p[1], r[2] - p[2]];
+        n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        if (n[1] < 0) n = [-n[0], -n[1], -n[2]];
+        var l = Math.hypot(n[0], n[1], n[2]) || 1; n = [n[0] / l, n[1] / l, n[2] / l];
+        [p, q, r].forEach(function (v) { tv.push(v[0], v[1], v[2], n[0], n[1], n[2]); });
+      }
+      for (i = 0; i + 1 < L; i++) for (j = 0; j + 1 < B; j++) {
+        a = P(i, j); b = P(i, j + 1); c = P(i + 1, j); d = P(i + 1, j + 1);
+        tri(a, b, c); tri(b, d, c);
+        lv.push(a[0], a[1], a[2], 0, 1, 0, b[0], b[1], b[2], 0, 1, 0, a[0], a[1], a[2], 0, 1, 0, c[0], c[1], c[2], 0, 1, 0);
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, bufT); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(tv), gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, bufL); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lv), gl.STATIC_DRAW);
+      S.tri = tv.length / 6; S.lines = lv.length / 6; S.yr = yr; S.draw();
+    };
+    S.draw = function () {
+      S.pending = false;
+      var cp = Math.cos(S.pitch), sp = Math.sin(S.pitch), cy = Math.cos(S.yaw), sy = Math.sin(S.yaw);
+      var rot = [cy, sp * sy, -cp * sy, 0, 0, cp, sp, 0, sy, -sp * cy, cp * cy, 0, 0, 0, 0, 1];
+      var tr = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -S.dist, 1];
+      var f = 1 / Math.tan(0.4), ar = canvas.width / canvas.height, nr = 0.1, fr = 20;
+      var pr = [f / ar, 0, 0, 0, 0, f, 0, 0, 0, 0, (fr + nr) / (nr - fr), -1, 0, 0, 2 * fr * nr / (nr - fr), 0];
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.clearColor(1, 1, 1, 1);
+      gl.enable(gl.DEPTH_TEST);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.uniformMatrix4fv(uM, false, new Float32Array(mul(pr, mul(tr, rot))));
+      gl.uniform3f(uL, 0.3, 0.8, 0.5);
+      gl.uniform2f(uY, S.yr[0], S.yr[1]);
+      function pass(buf, mode, cnt, edge) {
+        if (!cnt) return;
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.enableVertexAttribArray(lp); gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 24, 0);
+        gl.enableVertexAttribArray(ln); gl.vertexAttribPointer(ln, 3, gl.FLOAT, false, 24, 12);
+        gl.uniform1f(uE, edge);
+        gl.drawArrays(mode, 0, cnt);
+      }
+      gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
+      pass(bufT, gl.TRIANGLES, S.tri, 0);
+      gl.disable(gl.POLYGON_OFFSET_FILL);
+      pass(bufL, gl.LINES, S.lines, 1);
+    };
+    function redraw() { if (!S.pending) { S.pending = true; requestAnimationFrame(S.draw); } }
+    var drag = null;
+    canvas.addEventListener("pointerdown", function (e) {
+      drag = { x: e.clientX, y: e.clientY };
+      if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
+      canvas.style.cursor = "grabbing";
+    });
+    canvas.addEventListener("pointermove", function (e) {
+      if (!drag) return;
+      S.yaw += (e.clientX - drag.x) * 0.01;
+      S.pitch = Math.max(0.087, Math.min(1.484, S.pitch + (e.clientY - drag.y) * 0.01));
+      drag = { x: e.clientX, y: e.clientY }; redraw();
+    });
+    function up() { drag = null; canvas.style.cursor = "grab"; }
+    canvas.addEventListener("pointerup", up);
+    canvas.addEventListener("pointercancel", up);
+    canvas.addEventListener("wheel", function (e) {
+      e.preventDefault();
+      S.dist = Math.max(0.8, Math.min(8, S.dist * Math.exp(e.deltaY * 0.001))); redraw();
+    }, { passive: false });
+    return S;
+  }
+
+  function load(c) {
+    var say = statusOf(c), url = c.getAttribute("data-terrain-url");
+    if (!url) { say("Could not load terrain: missing data-terrain-url."); return Promise.resolve(null); }
+    return fetch(url).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function (d) {
+      var H = d.heights || [], ok = d.layers && d.layers.length && d.bins && H.length, flat = [];
+      if (ok) H.forEach(function (row) { row.forEach(function (v) { flat.push(v); }); });
+      if (!ok || !flat.length || flat.some(function (v) { return typeof v !== "number" || !isFinite(v); })) {
+        say("No terrain for this model."); return null;
+      }
+      return { c: c, say: say, d: d, med: median(flat), flat: flat };
+    }).catch(function (e) { say("Could not load terrain (" + e.message + ")."); return null; });
+  }
+
+  var groups = {};
+  canvases.forEach(function (c) {
+    var g = c.getAttribute("data-group");
+    if (g) (groups[g] = groups[g] || []).push(c);
+  });
+  var solo = canvases.filter(function (c) { return !c.getAttribute("data-group"); });
+
+  function show(item, base, yr) {
+    var S = Scene(item.c, item.say);
+    if (!S) return;
+    S.setMesh(item.d.layers.length, item.d.bins, item.d.heights, base, yr);
+    item.say("Median RMS: " + fmt(Math.pow(10, item.med)));
+  }
+  function range(items, base) {
+    var lo = Infinity, hi = -Infinity;
+    items.forEach(function (it) { it.flat.forEach(function (v) {
+      var y = E * (v - base); if (y < lo) lo = y; if (y > hi) hi = y; }); });
+    return [lo, Math.max(hi - lo, 1e-9)];
+  }
+  solo.forEach(function (c) {
+    load(c).then(function (it) { if (it) show(it, it.med, range([it], it.med)); });
+  });
+  Object.keys(groups).forEach(function (g) {
+    Promise.all(groups[g].map(load)).then(function (items) {
+      var ok = items.filter(Boolean);
+      if (!ok.length) return;
+      var base = ok.reduce(function (s, it) { return s + it.med; }, 0) / ok.length;
+      var yr = range(ok, base);
+      ok.forEach(function (it) { show(it, base, yr); });
+    });
+  });
+})();
