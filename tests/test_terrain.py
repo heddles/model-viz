@@ -90,7 +90,10 @@ def test_hf_and_http(srv):
     t = hf()
     write_st(d / "m.safetensors", t)
     st, body = get(base + "m/terrain")
-    assert st == 200 and set(body) == {"version", "hidden", "bins", "layers", "heights"}
+    assert st == 200 and set(body) == {"version", "hidden", "bins", "layers", "heights", "summary"}
+    assert body["version"] == 2
+    assert set(body["summary"]) == {"median", "roughness", "depth_trend", "ridges", "steps"}
+    assert body["summary"] == T.terrain_summary(body["heights"], body["layers"], body["hidden"])
     assert body["layers"] == [0, 1]
     check(body, t, 8)
 
@@ -273,3 +276,70 @@ def test_flat_note_mentions_nonfinite(tmp_path):
     p = tmp_path / "n.safetensors"
     write_st(p, hf(scale=np.nan))
     assert "non-finite" in T.model_terrain(p)["note"]
+
+
+def S(rows, hidden=64, layers=None):
+    return T.terrain_summary(rows, layers or list(range(len(rows))), hidden)
+
+
+def test_summary_basics():
+    s = S([[0, 1, 2], [1, 2, 3]])
+    assert s["median"] == 1.5 and s["depth_trend"] == pytest.approx(1.0)
+    assert s["roughness"] == pytest.approx(np.sqrt(2 / 3))
+    one = S([[0, 1, 2]])
+    assert one["depth_trend"] == 0.0 and one["steps"] == []
+    assert S([[0, 0], [1, 1], [2, 2]], layers=[0, 2, 5])["depth_trend"] == pytest.approx(2.0)
+
+
+def test_summary_ridges():
+    row = [0.0] * 10
+    row[1] = row[2] = 0.3
+    row[7] = 0.5
+    r = S([row] * 3, hidden=100)["ridges"]
+    assert [x["bins"] for x in r] == [[7, 7], [1, 2]]
+    assert r[0]["channels"] == [70, 80] and r[1]["channels"] == [10, 30]
+    assert r[0]["height"] == pytest.approx(0.5)
+    assert S([[0.15, 0, 0]] * 3)["ridges"][0]["bins"] == [0, 0]
+    assert S([[0.1499, 0, 0]] * 3)["ridges"] == []
+    big = [0.0] * 21
+    for k, i in enumerate(range(0, 21, 3)):
+        big[i] = 0.2 + 0.1 * k
+    r = S([big] * 3)["ridges"]
+    assert len(r) == 5 and [x["height"] for x in r] == sorted((x["height"] for x in r), reverse=True)
+    assert r[-1]["height"] == pytest.approx(0.4)
+    rows = [[0.0, 0.5, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    assert S(rows)["ridges"] == []
+    rows[1][1] = 0.5
+    assert len(S(rows)["ridges"]) == 1
+
+
+def rows_from_m(ms):
+    return [[v, v] for v in ms]
+
+
+def test_summary_steps():
+    assert S(rows_from_m([0, 0.09, 0.18]))["steps"] == []
+    s = S(rows_from_m([0, 0.03, 0.06, 0.16]), layers=[0, 2, 5, 9])["steps"]
+    assert len(s) == 1 and s[0]["after_layer"] == 5 and s[0]["before_layer"] == 9
+    assert s[0]["jump"] == pytest.approx(0.1)
+    assert S(rows_from_m([0, 0.04, 0.08, 0.18]))["steps"] == []
+    s = S(rows_from_m([0, 1, 1, 1, 1.5, 1.5, 2.5, 2.5, 2.5, 0.5]))["steps"]
+    assert [x["jump"] for x in s] == [-2, 1, 1]
+    assert len(s) == 3 and abs(s[0]["jump"]) >= abs(s[1]["jump"]) >= abs(s[2]["jump"])
+    s = S(rows_from_m([0, 0, 0, -0.5, -0.5]))["steps"]
+    assert s[0]["jump"] == pytest.approx(-0.5)
+
+
+def test_summary_shift_and_degenerate(tmp_path):
+    a = np.random.default_rng(0).normal(size=(3, 6))
+    x, y = S(a.tolist()), S((a + 1).tolist())
+    assert y["median"] == pytest.approx(x["median"] + 1)
+    assert x["roughness"] == pytest.approx(y["roughness"])
+    n = S([[float("nan"), 1.0]])
+    assert n == {"median": 0.0, "roughness": 0.0, "depth_trend": 0.0, "ridges": [], "steps": []}
+    json.dumps(n, allow_nan=False)
+    flat = S([[1.0, 1.0]] * 2)
+    assert flat["roughness"] == 0.0 and flat["ridges"] == [] and flat["steps"] == []
+    write_st(tmp_path / "n.safetensors", [("foo.weight", np.ones((4, 4)))])
+    assert "summary" not in T.model_terrain(tmp_path / "n.safetensors")
+    assert T.TERRAIN_VERSION == 2
