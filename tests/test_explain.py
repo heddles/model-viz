@@ -96,7 +96,7 @@ def test_findings_norm_ridges():
 
 def test_compare_findings():
     c = render_compare("a", "b")
-    for fid in ("level", "quantization", "similar"):
+    for fid in ("level", "quantization", "norms", "similar"):
         assert f"/guide#{fid}" in c and FEATURES[fid]["may_mean"] in c
     assert 'class="diff-explain"' in c
 
