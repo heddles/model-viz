@@ -60,9 +60,9 @@
   var VS = "attribute vec3 p;attribute vec3 n;uniform mat4 m;uniform vec3 lt;uniform vec2 yr;" +
     "varying float v;void main(){float d=max(dot(n,lt),0.0);float t=clamp((p.y-yr.x)/yr.y,0.0,1.0);" +
     "v=(0.35+0.5*d)*(1.0-0.3*t);gl_Position=m*vec4(p,1.0);}";
-  var FS = "precision mediump float;varying float v;uniform float edge;" +
+  var FS = "precision mediump float;varying float v;uniform float edge;uniform float band;" +
     "void main(){if(edge>0.5){gl_FragColor=vec4(0.86,0.8,0.93,1.0);return;}" +
-    "float l=clamp(v,0.0,1.0);gl_FragColor=vec4(hsl(285.0/360.0,0.55,l),1.0);}";
+    "float l=clamp(v,0.0,1.0);if(band>0.5)l=0.18+0.3*l;gl_FragColor=vec4(hsl(285.0/360.0,0.55,l),1.0);}";
   FS = FS.replace("void main", "float hue(float p,float q,float t){if(t<0.0)t+=1.0;if(t>1.0)t-=1.0;" +
     "if(t<1.0/6.0)return p+(q-p)*6.0*t;if(t<0.5)return q;if(t<2.0/3.0)return p+(q-p)*(2.0/3.0-t)*6.0;return p;}" +
     "vec3 hsl(float h,float s,float l){float q=l<0.5?l*(1.0+s):l+s-l*s;float p=2.0*l-q;" +
@@ -90,7 +90,9 @@
     var lp = gl.getAttribLocation(prog, "p"), ln = gl.getAttribLocation(prog, "n");
     var uM = gl.getUniformLocation(prog, "m"), uL = gl.getUniformLocation(prog, "lt");
     var uY = gl.getUniformLocation(prog, "yr"), uE = gl.getUniformLocation(prog, "edge");
-    var bufT = gl.createBuffer(), bufL = gl.createBuffer();
+    var uB = gl.getUniformLocation(prog, "band");
+    var bufT = gl.createBuffer(), bufL = gl.createBuffer(), bufN = gl.createBuffer();
+    S.nt = 0;
     S.yr = [0, 1];
     S.setMesh = function (layers, bins, heights, base, yr) {
       var L = layers, B = bins, y = [], i, j;
@@ -116,6 +118,24 @@
       S.grid = { L: L, B: B, y: y };
       S.tri = tv.length / 6; S.lines = lv.length / 6; S.yr = yr; S.draw();
     };
+    // Norm band: a thin strip past the front edge (z > 0.5), same channel axis (x),
+    // same height units. One ribbon row per layer; null rows leave a gap.
+    S.setNorms = function (layers, bins, norms, base) {
+      var L = layers, B = bins, v = [], i, j;
+      function Q(i, j) {
+        var z = 0.54 + 0.08 * (L > 1 ? i / (L - 1) : 0);
+        return [(B > 1 ? j / (B - 1) : 0.5) - 0.5, E * (norms[i][j] - base), z];
+      }
+      for (i = 0; norms && i + 1 < L; i++) {
+        if (!norms[i] || !norms[i + 1]) continue;
+        for (j = 0; j + 1 < B; j++) {
+          var a = Q(i, j), b = Q(i, j + 1), c = Q(i + 1, j), d = Q(i + 1, j + 1);
+          [a, b, c, b, d, c].forEach(function (q) { v.push(q[0], q[1], q[2], 0, 1, 0); });
+        }
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, bufN); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
+      S.nt = v.length / 6; S.draw();
+    };
     S.draw = function () {
       S.pending = false;
       var cp = Math.cos(S.pitch), sp = Math.sin(S.pitch), cy = Math.cos(S.yaw), sy = Math.sin(S.yaw);
@@ -136,12 +156,13 @@
         gl.bindBuffer(gl.ARRAY_BUFFER, buf);
         gl.enableVertexAttribArray(lp); gl.vertexAttribPointer(lp, 3, gl.FLOAT, false, 24, 0);
         gl.enableVertexAttribArray(ln); gl.vertexAttribPointer(ln, 3, gl.FLOAT, false, 24, 12);
-        gl.uniform1f(uE, edge);
+        gl.uniform1f(uE, edge); gl.uniform1f(uB, buf === bufN ? 1 : 0);
         gl.drawArrays(mode, 0, cnt);
       }
       gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1, 1);
       pass(bufT, gl.TRIANGLES, S.tri, 0);
       gl.disable(gl.POLYGON_OFFSET_FILL);
+      pass(bufN, gl.TRIANGLES, S.nt, 0);
       pass(bufL, gl.LINES, S.lines, 1);
     };
     function redraw() { if (!S.pending) { S.pending = true; requestAnimationFrame(S.draw); } }
@@ -230,7 +251,14 @@
         say(!ok && typeof d.note === "string" && d.note ? d.note : "No terrain for this model.");
         return null;
       }
-      return { c: c, say: say, d: d, med: median(flat), flat: flat };
+      var N = d.norms, nf = [];
+      if (Array.isArray(N) && N.length === d.layers.length && N.every(function (r) {
+        return r === null || (Array.isArray(r) && r.length === d.bins && r.every(function (v) {
+          return typeof v === "number" && isFinite(v); })); })) {
+        N.forEach(function (r) { if (r) r.forEach(function (v) { nf.push(v); }); });
+        if (!nf.length) N = null;
+      } else { N = null; nf = []; }
+      return { c: c, say: say, d: d, med: median(flat), flat: flat, norms: N, nflat: nf };
     }).catch(function (e) { say("Could not load terrain (" + e.message + ")."); return null; });
   }
 
@@ -284,6 +312,7 @@
     var S = Scene(item.c, item.say);
     if (!S) return;
     S.setMesh(item.d.layers.length, item.d.bins, item.d.heights, base, yr);
+    if (item.norms) S.setNorms(item.d.layers.length, item.d.bins, item.norms, base);
     var m = "Median RMS: " + fmt(Math.pow(10, item.med));
     var idle = typeof item.d.note === "string" && item.d.note ? item.d.note + " " + m : m;
     item.say(idle);
@@ -291,7 +320,7 @@
   }
   function range(items, base) {
     var lo = Infinity, hi = -Infinity;
-    items.forEach(function (it) { it.flat.forEach(function (v) {
+    items.forEach(function (it) { it.flat.concat(it.nflat || []).forEach(function (v) {
       var y = E * (v - base); if (y < lo) lo = y; if (y > hi) hi = y; }); });
     return [lo, Math.max(hi - lo, 1e-9)];
   }

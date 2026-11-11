@@ -90,10 +90,10 @@ def test_hf_and_http(srv):
     t = hf()
     write_st(d / "m.safetensors", t)
     st, body = get(base + "m/terrain")
-    assert st == 200 and set(body) == {"version", "hidden", "bins", "layers", "heights", "summary"}
-    assert body["version"] == 3
-    assert set(body["summary"]) == {"median", "roughness", "depth_trend", "ridges", "steps"}
-    assert body["summary"] == T.terrain_summary(body["heights"], body["layers"], body["hidden"])
+    assert st == 200 and set(body) == {"version", "hidden", "bins", "layers", "heights", "norms", "summary"}
+    assert body["version"] == T.TERRAIN_VERSION
+    assert set(body["summary"]) == {"median", "roughness", "depth_trend", "ridges", "steps", "norm_ridges"}
+    assert body["summary"] == T.terrain_summary(body["heights"], body["layers"], body["hidden"], norms=body["norms"])
     assert body["layers"] == [0, 1]
     check(body, t, 8)
 
@@ -340,13 +340,134 @@ def test_summary_shift_and_degenerate(tmp_path):
     assert y["median"] == pytest.approx(x["median"] + 1)
     assert x["roughness"] == pytest.approx(y["roughness"])
     n = S([[float("nan"), 1.0]])
-    assert n == {"median": 0.0, "roughness": 0.0, "depth_trend": 0.0, "ridges": [], "steps": []}
+    assert n == {"median": 0.0, "roughness": 0.0, "depth_trend": 0.0, "ridges": [], "steps": [],
+                 "norm_ridges": []}
     json.dumps(n, allow_nan=False)
     flat = S([[1.0, 1.0]] * 2)
     assert flat["roughness"] == 0.0 and flat["ridges"] == [] and flat["steps"] == []
     write_st(tmp_path / "n.safetensors", [("foo.weight", np.ones((4, 4)))])
     assert "summary" not in T.model_terrain(tmp_path / "n.safetensors")
-    assert T.TERRAIN_VERSION == 3
+    assert T.TERRAIN_VERSION == 4
+
+
+# ---- norms (G28) ----
+
+def _gain_oracle(arrs, hidden):
+    bins = min(64, hidden)
+    s = sum(np.asarray(a, np.float32).astype(np.float64) ** 2 for a in arrs)
+    return [float(np.log10(max(np.sqrt(s[b * hidden // bins:(b + 1) * hidden // bins].sum()
+                                      / (len(arrs) * ((b + 1) * hidden // bins - b * hidden // bins))), 1e-12)))
+            for b in range(bins)]
+
+
+def _norm_model(hidden=8, extra=()):
+    r = np.random.default_rng(3)
+    g1, g2 = r.normal(size=hidden), r.normal(size=hidden)
+    t = [("model.embed_tokens.weight", r.normal(size=(6, hidden))),
+         ("model.layers.0.self_attn.q_proj.weight", r.normal(size=(hidden, hidden))),
+         ("model.layers.0.input_layernorm.weight", g1),
+         ("model.layers.0.post_attention_layernorm.weight", g2),
+         ("model.layers.1.self_attn.q_proj.weight", r.normal(size=(hidden, hidden)))]
+    return t + list(extra), (g1, g2)
+
+
+def test_norms_values_and_chunked(tmp_path):
+    t, (g1, g2) = _norm_model()
+    write_st(tmp_path / "a.safetensors", t)
+    for chunk in (None, 3):
+        b = T.model_terrain(tmp_path / "a.safetensors", chunk=chunk)
+        assert len(b["norms"]) == len(b["layers"]) == 2
+        np.testing.assert_allclose(b["norms"][0], _gain_oracle([g1, g2], 8), atol=1e-6)
+        assert b["norms"][1] is None
+
+
+def test_norms_exclusions(tmp_path):
+    r = np.random.default_rng(4)
+    extra = [("model.layers.0.self_attn.q_norm.weight", r.normal(size=8)),
+             ("model.layers.0.self_attn.k_norm.weight", r.normal(size=8)),
+             ("model.layers.0.post_feedforward_layernorm.bias", r.normal(size=8)),
+             ("model.layers.0.other_norm.weight", r.normal(size=4))]
+    t, (g1, g2) = _norm_model(extra=extra)
+    write_st(tmp_path / "a.safetensors", t)
+    b = T.model_terrain(tmp_path / "a.safetensors")
+    np.testing.assert_allclose(b["norms"][0], _gain_oracle([g1, g2], 8), atol=1e-6)
+    t = [x for x in t if "layernorm" not in x[0]] + extra[:2]
+    write_st(tmp_path / "b.safetensors", t)
+    assert T.model_terrain(tmp_path / "b.safetensors")["norms"] == [None, None]
+    assert not T._is_gain("blk.0.attn_q_norm.weight", (8,), 8)
+    assert T._is_gain("blk.0.attn_norm.weight", (8,), 8)
+
+
+def test_norms_gguf(tmp_path):
+    r = np.random.default_rng(5)
+    g = r.normal(size=32).astype("<f4")
+    ts = [("token_embd.weight", [32, 16], F32, r.normal(size=(16, 32)).astype("<f4")),
+          ("blk.0.attn_q.weight", [32, 32], F32, r.normal(size=(32, 32)).astype("<f4")),
+          ("blk.0.attn_norm.weight", [32], F32, g),
+          ("blk.0.attn_q_norm.weight", [32], F32, np.ones(32, "<f4"))]
+    p = tmp_path / "m.gguf"
+    p.write_bytes(build_gguf(ts))
+    b = T.model_terrain(p)
+    np.testing.assert_allclose(b["norms"][0], _gain_oracle([g], 32), atol=1e-6)
+
+
+def test_norms_single_data_pass(tmp_path, monkeypatch):
+    t, _ = _norm_model()
+    write_st(tmp_path / "a.safetensors", t)
+    calls = []
+    orig = T.read_values
+    monkeypatch.setattr(T, "read_values", lambda *a, **k: (calls.append(1), orig(*a, **k))[1])
+    T.model_terrain(tmp_path / "a.safetensors")
+    assert len(calls) == 2
+
+
+def test_degenerate_norms(tmp_path):
+    from model_viz.guide import guide_example
+    write_st(tmp_path / "n.safetensors", [("foo.weight", np.ones((4, 4)))])
+    assert T.model_terrain(tmp_path / "n.safetensors")["norms"] == []
+    write_st(tmp_path / "o.safetensors", [("model.embed_tokens.weight", np.ones((3, 4)))])
+    assert T.model_terrain(tmp_path / "o.safetensors")["norms"] == []
+    g = guide_example("ridge")
+    assert len(g["norms"]) == len(g["layers"])
+
+
+def test_norm_ridges():
+    h = [[0.0] * 8] * 3
+    s = T.terrain_summary(h, [0, 1, 2], 16,
+                          norms=[[0, 0, 0.5, 0.5, 0, 0, 0, 0], None, [0, 0, 0.6, 0.5, 0, 0, 0, 0]])
+    assert s["ridges"] == []
+    assert [(r["bins"], r["channels"]) for r in s["norm_ridges"]] == [([2, 3], [4, 8])]
+    assert s["norm_ridges"][0]["height"] == pytest.approx(0.55)
+    assert T.terrain_summary(h, [0, 1, 2], 16, norms=[None] * 3)["norm_ridges"] == []
+    assert T.terrain_summary(h, [0, 1, 2], 16)["norm_ridges"] == []
+
+
+def test_findings_norm_overlap():
+    from model_viz.viewer import render_findings
+    def f(nch):
+        return render_findings({"summary": {"median": 0, "roughness": 0, "depth_trend": 0,
+                                            "ridges": [{"channels": [8, 20], "height": 1}],
+                                            "norm_ridges": [{"channels": nch, "height": 0.9}], "steps": []}})
+    assert "same channels as the weight ridge at channels 8 to 20" in f([16, 24])
+    assert "Norm ridge: channels 30 to 40" in f([30, 40]) and "same channels as the weight ridge" not in f([30, 40])
+    assert "same channels as the weight ridge" not in f([20, 24])
+
+
+def test_cache_norms_and_version(srv):
+    d, base, _ = srv
+    write_st(d / "m.safetensors", hf())
+    assert len(get(base + "m/terrain")[1]["norms"]) == 2
+    from model_viz.diskcache import DiskCache, PAYLOAD_VERSIONS
+    from model_viz.sharded import path_signature
+    c = DiskCache(d / "c")
+    key = (str(d.resolve()), path_signature(d / "m.safetensors"))
+    c.put("terrain", key, {"x": 1})
+    assert c.get("terrain", key) == {"x": 1}
+    PAYLOAD_VERSIONS["terrain"] -= 1
+    try:
+        assert c.get("terrain", key) is None
+    finally:
+        PAYLOAD_VERSIONS["terrain"] += 1
 
 
 def ridge_model(hidden=8, layers=3, ch=3):
@@ -380,7 +501,7 @@ def test_ridge_roles_layers_cells(tmp_path):
     p = tmp_path / "m.safetensors"
     write_st(p, named)
     t = T.model_terrain(p)
-    assert T.TERRAIN_VERSION == 3
+    assert T.TERRAIN_VERSION == 4
     r = t["summary"]["ridges"][0]
     lo, hi = r["channels"]
     roles, layers = brute(named, 8, lo, hi)

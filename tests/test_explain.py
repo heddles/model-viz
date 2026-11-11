@@ -91,7 +91,7 @@ def test_findings_malformed_ridge_evidence():
 
 def test_findings_norm_ridges():
     out = render_findings({"summary": {"norm_ridges": [{"channels": [3, 9]}]}})
-    assert "Norm gains: ridge at channels 3 to 9" in out and "/guide#norms" in out
+    assert "Norm ridge: channels 3 to 9" in out and "/guide#norms" in out
 
 
 def test_compare_findings():
