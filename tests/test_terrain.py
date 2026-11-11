@@ -449,8 +449,8 @@ def test_findings_norm_overlap():
                                             "ridges": [{"channels": [8, 20], "height": 1}],
                                             "norm_ridges": [{"channels": nch, "height": 0.9}], "steps": []}})
     assert "same channels as the weight ridge at channels 8 to 20" in f([16, 24])
-    assert "Norm ridge: channels 30 to 40" in f([30, 40]) and "same channels" not in f([30, 40])
-    assert "same channels" not in f([20, 24])
+    assert "Norm ridge: channels 30 to 40" in f([30, 40]) and "same channels as the weight ridge" not in f([30, 40])
+    assert "same channels as the weight ridge" not in f([20, 24])
 
 
 def test_cache_norms_and_version(srv):

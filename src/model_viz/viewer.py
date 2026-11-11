@@ -6,6 +6,7 @@ import html
 import math
 from urllib.parse import quote
 
+from model_viz.explain import FEATURES, GROUND_RULES, LABEL_DEFS, LABELS, SOURCES
 from model_viz.fingerprint import classify
 from model_viz.guide import EXAMPLES
 
@@ -23,6 +24,10 @@ _CSS = (
     "details.layer-group{margin:1rem 0}details.layer-group>summary{cursor:pointer;font-weight:600}"
     "canvas.terrain-gl{display:block;max-width:100%;background:#fff;border:1px solid #ddd;border-radius:6px;touch-action:none;cursor:grab}"
     "nav{margin-bottom:1rem}"
+    ".confidence{font-size:.8rem;border:1px solid #888;border-radius:4px;padding:0 .3rem}"
+    ".confidence[data-label='well established']{background:#dff0d8}"
+    ".confidence[data-label='plausible']{background:#fcf8e3}"
+    ".confidence[data-label='not known']{background:#eee}"
     ".compare{display:flex;gap:1rem;flex-wrap:wrap}"
     "canvas#gl{display:block;max-width:100%;background:#10131a;border-radius:6px;touch-action:none;cursor:grab}"
 )
@@ -50,6 +55,12 @@ def _terrain_canvas(model_id: str, canvas_id: str, label: str, group: str = "") 
     )
 
 
+def _explain_p(fid: str, cls: str) -> str:
+    f = FEATURES[fid]
+    return (f'<p class="{cls}"><span class="may-mean">{html.escape(f["may_mean"])}</span> '
+            f'{_label(f["label"])} <a href="/guide#{fid}">What this means</a></p>\n')
+
+
 def render_compare(a_id: str, b_id: str) -> str:
     e = html.escape
     body = (
@@ -61,10 +72,19 @@ def render_compare(a_id: str, b_id: str) -> str:
         + "\n</div>\n"
         + '<section id="terrain-diff" data-diff-url="'
         + e("/api/analysis/terrain-diff?a=" + quote(a_id, safe="") + "&b=" + quote(b_id, safe=""), quote=True)
-        + '">\n<h2>Where they differ</h2>\n<p class="diff-status" role="status">Loading difference...</p>\n'
+        + '">\n<h2>Where they differ</h2>\n'
+        + _explain_p("quantization", "diff-explain") +
+        '<p class="diff-status" role="status">Loading difference...</p>\n'
         '<div class="diff-map"></div>\n<p class="diff-summary"></p>\n<ol class="diff-top"></ol>\n</section>\n'
         "<p>Shared absolute height axis: both terrains use the same offset and scale, "
         "so a model with larger RMS sits higher.</p>\n"
+        '<section id="compare-findings" class="findings">\n<h2>What the differences may mean</h2>\n<ul>\n'
+        + "\n".join(_finding(t, f) for t, f in (
+            ("Level: how high one model stands above the other.", "level"),
+            ("Quantization change: the cells that differ in the difference map.", "quantization"),
+            ("Norm band: the shaded band of per-layer norms in each terrain.", "norms"),
+            ("Similar terrains: a small distance between the two.", "similar")))
+        + "\n</ul>\n</section>\n"
         '<noscript>Enable JavaScript for the terrains.</noscript>\n'
         '<script src="/static/terrain.js" defer></script>'
     )
@@ -150,7 +170,33 @@ def _overlap(a, b) -> bool:
         return False
 
 
-def render_findings(terrain: object) -> str:
+def _label(label: str) -> str:
+    return f'<span class="confidence" data-label="{html.escape(label, quote=True)}">{html.escape(label)}</span>'
+
+
+def _finding(text: str, fid: str, extra: str = "") -> str:
+    """One finding: its text, the may-mean sentence, the confidence label and a guide link."""
+    f = FEATURES[fid]
+    return (f"<li>{html.escape(text)} <span class=\"may-mean\">{html.escape(f['may_mean'])}</span> "
+            f"{_label(f['label'])} <a href=\"/guide#{fid}\">What this means</a>{extra}</li>")
+
+
+def _top_role(r: dict) -> str:
+    roles = r.get("roles")
+    if not isinstance(roles, dict) or not roles or not all(isinstance(k, str) and _num(v) for k, v in roles.items()):
+        return ""
+    k, v = max(roles.items(), key=lambda kv: kv[1])
+    return f"mostly {k} ({round(v * 100)}%)"
+
+
+def _layers_of(r: dict) -> list[int]:
+    ly = r.get("layers")
+    if isinstance(ly, list) and ly and all(isinstance(x, int) and not isinstance(x, bool) for x in ly):
+        return ly
+    return []
+
+
+def render_findings(terrain: object, model_id: str | None = None) -> str:
     """Plain-text terrain findings, rendered server-side (no JS needed)."""
     e = html.escape
     t = terrain if isinstance(terrain, dict) else {}
@@ -161,29 +207,42 @@ def render_findings(terrain: object) -> str:
     if not isinstance(s, dict):
         why = note or "the terrain could not be summarised for this model."
         return head + f"<p>No findings: {e(why)}</p>\n</section>"
-    items = [f"Level (median height, log10 RMS): {_fmt(s.get('median'))}",
-             f"Roughness: {_fmt(s.get('roughness'))}"]
+    items: list[tuple[str, str | None, str]] = [
+        (f"Level (median height, log10 RMS): {_fmt(s.get('median'))}", "level", ""),
+        (f"Roughness: {_fmt(s.get('roughness'))}", "roughness", "")]
     tr = s.get("depth_trend")
     word = "n/a"
     if _num(tr):
         word = "flat" if abs(tr) < 1e-9 else ("rising" if tr > 0 else "falling")
-    items.append(f"Depth trend: {_fmt(tr)} per full depth ({word})")
+    items.append((f"Depth trend: {_fmt(tr)} per full depth ({word})", "depth", ""))
     rl = s.get("ridges")
     ridges = [r for r in rl if isinstance(r, dict)] if isinstance(rl, list) else []
     if ridges:
-        items.append(f"{_plural(len(ridges), 'ridge')} found.")
+        items.append((f"{_plural(len(ridges), 'ridge')} found.", None, ""))
         for r in ridges:
             ch = r.get("channels")
             ch = ch if isinstance(ch, (list, tuple)) and len(ch) >= 2 else (None, None)
-            items.append(f"Ridge: channels {_int(ch[0])} to {_int(ch[1])}, height {_fmt(r.get('height'))}")
+            text = f"Ridge: channels {_int(ch[0])} to {_int(ch[1])}, height {_fmt(r.get('height'))}"
+            role, layers = _top_role(r), _layers_of(r)
+            if role:
+                text += f", {role}"
+            if layers:
+                text += ", layers " + ", ".join(str(x) for x in layers)
+            extra = ""
+            bins = r.get("bins")
+            b0 = bins[0] if isinstance(bins, (list, tuple)) and bins else None
+            if model_id and layers and isinstance(b0, int) and not isinstance(b0, bool):
+                href = f"/api/models/{quote(model_id, safe='')}/terrain/cell?layer={int(layers[0])}&bin={int(b0)}"
+                extra = f' <a href="{html.escape(href, quote=True)}">cell breakdown</a>'
+            items.append((text, "ridges", extra))
     else:
-        items.append("No ridges found.")
+        items.append(("No ridges found.", None, ""))
     nl = s.get("norm_ridges")
     nridges = [r for r in nl if isinstance(r, dict)] if isinstance(nl, list) else []
     nrows = t.get("norms")
     has_norms = isinstance(nrows, list) and any(r is not None for r in nrows)
     if nridges:
-        items.append(f"{_plural(len(nridges), 'norm ridge')} found.")
+        items.append((f"{_plural(len(nridges), 'norm ridge')} found.", None, ""))
         wch = [r.get("channels") for r in ridges]
         for r in nridges:
             ch = r.get("channels")
@@ -192,23 +251,32 @@ def render_findings(terrain: object) -> str:
             hit = next((w for w in wch if isinstance(w, (list, tuple)) and len(w) >= 2 and _overlap(ch, w)), None)
             if hit is not None:
                 line += f" \u2014 same channels as the weight ridge at channels {_int(hit[0])} to {_int(hit[1])}"
-            items.append(line)
+            items.append((line, "norms", ""))
     elif has_norms:
-        items.append("No norm ridges found.")
+        items.append(("No norm ridges found.", None, ""))
     else:
-        items.append("No norm gains found.")
+        items.append(("No norm gains found.", None, ""))
     sl = s.get("steps")
     steps = [r for r in sl if isinstance(r, dict)] if isinstance(sl, list) else []
     if steps:
-        items.append(f"{_plural(len(steps), 'step')} found.")
+        items.append((f"{_plural(len(steps), 'step')} found.", None, ""))
         for st in steps:
             j = st.get("jump")
             d = "up" if _num(j) and j > 0 else "down"
-            items.append(f"Step between layer {_int(st.get('after_layer'))} and layer "
-                         f"{_int(st.get('before_layer'))}: jumps {d} by {_fmt(abs(j) if _num(j) else None)}")
+            al = st.get("after_layer")
+            extra = ""
+            if model_id and _num(al):
+                extra = f' <a href="/view/{quote(model_id, safe="")}?layer={int(al)}">open layer</a>'
+            items.append((f"Step between layer {_int(al)} and layer "
+                          f"{_int(st.get('before_layer'))}: jumps {d} by {_fmt(abs(j) if _num(j) else None)}",
+                          "steps", extra))
     else:
-        items.append("No steps found.")
-    out = head + "<ul>\n" + "\n".join(f"<li>{e(i)}</li>" for i in items) + "\n</ul>"
+        items.append(("No steps found.", None, ""))
+    lis = [_finding(t, f, x) if f else f"<li>{e(t)}</li>" for t, f, x in items]
+    nf = FEATURES["norms"]
+    lis.append(f"<li>Norm-gain band: <span class=\"may-mean\">{e(nf['may_mean'])}</span> "
+               f"{_label(nf['label'])} <a href=\"/guide#norms\">What this means</a></li>")
+    out = head + "<ul>\n" + "\n".join(lis) + "\n</ul>"
     if note:
         out += f'\n<p class="note">{e(note)}</p>'
     return out + "\n</section>"
@@ -249,7 +317,7 @@ def render_model(model_id: str, rows: list[dict], layer: int | None = None, terr
         '<script src="/static/terrain.js" defer></script>\n</section>'
     )
     if rows:
-        parts.append(render_findings(terrain))
+        parts.append(render_findings(terrain, model_id))
     cols = ("mean", "std", "l2_norm", "zero_fraction", "nonfinite_count")
     head = "".join(f"<th>{c}</th>" for c in ("name", "dtype", "shape") + cols)
     groups: dict[object, list[str]] = {}
@@ -289,6 +357,25 @@ _CAPTIONS = {
 }
 
 
+def _guide_section(fid: str) -> str:
+    e = html.escape
+    f = FEATURES[fid]
+    nm = f["not_mean_label"]
+    check = "".join(f'<li><a href="{e(h, quote=True)}">{e(t)}</a></li>' for t, h in f["check"])
+    src = "".join(f'<li><a href="{e(SOURCES[k]["url"], quote=True)}">{e(SOURCES[k]["text"])}</a></li>'
+                  for k in f["sources"])
+    check_extra = f" {e(f['check_text'])}" if f.get("check_text") else ""
+    return (
+        f'<section id="{fid}" class="feature">\n<h2>{e(f["title"])}</h2>\n'
+        f'<h3>What you see</h3>\n<p>{e(f["see"])}</p>\n'
+        f'<h3>What is known</h3>\n<p>{e(f["known"])}{" " + _label(f["known_label"]) if f["known_label"] else ""}</p>\n'
+        f'<h3>What it may mean</h3>\n<p>{e(f["may_mean"])} {_label(f["label"])}</p>\n'
+        f'<h3>What it does not mean</h3>\n<p>{e(f["not_mean"])}{" " + _label(nm) if nm else ""}</p>\n'
+        f'<h3>How to check it here</h3>\n<ul>{check}</ul>\n<p>{check_extra.strip()}</p>\n'
+        f'<h3>Sources</h3>\n<ul>{src or "<li>None: the reference cites no paper for this.</li>"}</ul>\n</section>\n'
+    )
+
+
 def render_guide() -> str:
     e = html.escape
     figs = "\n".join(
@@ -314,7 +401,13 @@ def render_guide() -> str:
         "<section><h2>What it does not say</h2>\n"
         "<p>The terrain is not a measure of capability or accuracy. "
         "Whether shape predicts ability is an open question, unreliable below 10 models.</p></section>\n"
-        "<section><h2>Examples</h2>\n" + figs + "\n</section>\n"
+        '<section id="ground-rules"><h2>Ground rules</h2>\n<ol>\n'
+        + "".join(f"<li>{e(r)}</li>\n" for r in GROUND_RULES)
+        + "</ol>\n<p>Every explanation carries one confidence label:</p>\n<ul>\n"
+        + "".join(f"<li>{_label(k)}: {e(LABEL_DEFS[k])}</li>\n" for k in LABELS)
+        + "</ul></section>\n"
+        + "".join(_guide_section(fid) for fid in FEATURES)
+        + "<section><h2>Examples</h2>\n" + figs + "\n</section>\n"
         '<noscript>Enable JavaScript for the terrains.</noscript>\n'
         '<script src="/static/terrain.js" defer></script>'
     )
