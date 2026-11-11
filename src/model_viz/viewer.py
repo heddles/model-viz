@@ -82,6 +82,7 @@ def render_compare(a_id: str, b_id: str) -> str:
         + "\n".join(_finding(t, f) for t, f in (
             ("Level: how high one model stands above the other.", "level"),
             ("Quantization change: the cells that differ in the difference map.", "quantization"),
+            ("Norm band: the shaded band of per-layer norms in each terrain.", "norms"),
             ("Similar terrains: a small distance between the two.", "similar")))
         + "\n</ul>\n</section>\n"
         '<noscript>Enable JavaScript for the terrains.</noscript>\n'
