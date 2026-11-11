@@ -75,7 +75,7 @@ FEATURES: dict[str, dict] = {
         "label": PL,
         "not_mean": "Not capability. A model without norm ridges is not \"cleaner\".",
         "not_mean_label": None,
-        "check": [("Look at the norm band under the terrain and compare its ridges with the weight ridges (norms, norm_ridges)", "/view")],
+        "check": [("Look at the norm band under the terrain and compare its ridges with the weight ridges (norms, norm_ridges): /api/models/<id>/terrain", "/view#norm-band")],
         "sources": ["bert"],
     },
     "roughness": {

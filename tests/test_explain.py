@@ -99,3 +99,9 @@ def test_compare_findings():
     for fid in ("level", "quantization", "similar"):
         assert f"/guide#{fid}" in c and FEATURES[fid]["may_mean"] in c
     assert 'class="diff-explain"' in c
+
+
+def test_norm_band_check_link_is_contract_anchor():
+    g = render_guide()
+    assert 'href="/view#norm-band"' in g
+    assert "/api/models/&lt;id&gt;/terrain" in g
