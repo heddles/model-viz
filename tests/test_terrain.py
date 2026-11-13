@@ -527,3 +527,39 @@ def test_cell_detail_zero_total():
     c = {"rows": {"0": [{"name": "a", "role": "attn_q", "bins": [0, 0]}, {"name": "b", "role": "ffn_up", "bins": [0, 0]}]}}
     d = T.cell_detail(c, t, 0, 1)
     assert [x["share"] for x in d["tensors"]] == [0.5, 0.5]
+
+
+def _one_layer_name():
+    return "model.layers.0.mlp.down_proj.weight"
+
+
+@pytest.mark.parametrize("shape,hidden", [((64, 64), 64), ((64, 128), 64)])
+def test_one_layer_plain(tmp_path, shape, hidden):
+    p = tmp_path / "m.safetensors"
+    write_st(p, [(_one_layer_name(), np.random.default_rng(0).normal(size=shape))])
+    d = T.model_terrain(p)
+    assert d["hidden"] == hidden and d["layers"] == [0]
+    assert len(d["heights"]) == 1 and len(d["heights"][0]) == 64
+    assert "no layers could be derived" not in d.get("note", "")
+
+
+def test_one_layer_64_mxfp8(tmp_path):
+    from tests.test_mxfp8 import write
+    p = tmp_path / "m.safetensors"
+    codes = np.random.default_rng(0).integers(0x20, 0x50, 64 * 64, dtype=np.uint8).tobytes()
+    write(p, [(_one_layer_name(), "F8_E4M3", (64, 64), codes),
+              (_one_layer_name() + "_scale", "U8", (64, 2), bytes([127]) * 128)])
+    d = T.model_terrain(p)
+    assert d["hidden"] == 64 and d["layers"] == [0]
+    assert len(d["heights"]) == 1 and len(d["heights"][0]) == 64
+    assert "no layers could be derived" not in d.get("note", "")
+
+
+def test_note_no_cells(tmp_path):
+    p = tmp_path / "m.safetensors"
+    write_st(p, [("model.embed_tokens.weight", np.ones((10, 8))),
+                 (_one_layer_name(), np.ones((4, 4)))])
+    d = T.model_terrain(p)
+    assert d["layers"] == [] and d["heights"] == []
+    assert d["note"] == T.NOTE_NO_CELLS.format(hidden=8)
+    assert "no layers could be derived" not in d["note"]
