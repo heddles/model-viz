@@ -126,9 +126,9 @@ def test_plain_fp8_without_scale(tmp_path):
             _, v = read_tensor(f, "m.weight")
             np.testing.assert_allclose(flat(v), exp)
         else:
-            assert tensor_headers(f)[0] == ("m.weight", "F8_E4M3", (ROWS, COLS))
+            assert tensor_headers(f) == [("m.weight", "F8_E4M3", (ROWS, COLS))]
             recs = list(read_safetensors(f))
-            assert any("unsupported dtype" in r.get("error", "") for r in recs)
+            assert len(recs) == 1 and "scale shape mismatch" in recs[0]["error"]
 
 
 def test_only_filter_fetches_scale(tmp_path):
@@ -210,3 +210,48 @@ def test_big_tensor_streams(tmp_path):
         tracemalloc.stop()
     assert st["dtype"] == "MXFP8" and len(span) == 97
     assert peak < 48 * 1024 * 1024
+
+
+def _mismatch_file(path, cols=64, sc_shape=(8, 3)):
+    codes = bytes([0x38]) * (8 * cols)
+    sc = bytes([127]) * math.prod(sc_shape)
+    write(path, [("m.weight", "F8_E4M3", (8, cols), codes), ("m.weight_scale", "U8", sc_shape, sc)])
+
+
+@pytest.mark.parametrize("cols,sc_shape,exp", [(64, (8, 3), "[8, 2]"), (48, (8, 1), "cols % 32")])
+def test_scale_shape_mismatch_reports_weight_error(tmp_path, cols, sc_shape, exp):
+    p = tmp_path / "x.safetensors"
+    _mismatch_file(p, cols, sc_shape)
+    ents = list(read_safetensors(p))
+    assert len(ents) == 1 and ents[0]["name"] == "m.weight"
+    e = ents[0]
+    assert "scale shape mismatch" in e["error"] and str(list(sc_shape)) in e["error"] and exp in e["error"]
+    assert set(e) == {"name", "dtype", "shape", "error"}
+    assert "U8" not in e["error"]
+    assert [h[0] for h in tensor_headers(p)] == ["m.weight"]
+    with pytest.raises(readers.UnsupportedDtype, match="scale shape mismatch"):
+        read_tensor(p, "m.weight")
+
+
+def test_scale_shape_mismatch_server_200(tmp_path):
+    d = tmp_path / "models"
+    d.mkdir()
+    _mismatch_file(d / "mm.safetensors")
+    srv = make_server(d, 0)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/api/models/mm/tensors") as r:
+            assert r.status == 200
+            body = r.read()
+        assert b"scale shape mismatch" in body and b"weight_scale\"" not in body and b"U8" not in body
+    finally:
+        srv.shutdown(); srv.server_close(); t.join(5)
+
+
+def test_plain_fp8_and_standalone_u8_unchanged(tmp_path):
+    p = tmp_path / "y.safetensors"
+    write(p, [("a.weight", "F8_E4M3", (2, 32), bytes([0x38]) * 64), ("b.other", "U8", (2,), b"\0\0")])
+    ents = {e["name"]: e for e in read_safetensors(p)}
+    assert "error" not in ents["a.weight"]
+    assert "unsupported dtype 'U8'" in ents["b.other"]["error"]
