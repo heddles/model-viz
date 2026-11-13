@@ -253,7 +253,8 @@ class _Ent:
 
 @dataclass(frozen=True, slots=True)
 class _Item:
-    """One listed tensor; ``parts`` is (packed, scale, global) names for NVFP4."""
+    """One listed tensor; ``parts`` is (packed, scale, global) names for NVFP4
+    and (codes, scale) names for MXFP8."""
 
     name: str
     dtype: str
@@ -328,6 +329,17 @@ def _group(rows: list[tuple[str, str, tuple[int, ...]]]) -> list[_Item]:
             (name, f"{m}.weight_scale", f"{m}.{gname}"), invert,
         )
         dropped.update(grouped[name].parts[1:])
+    for name, dtype, shape in rows:
+        if dtype != "F8_E4M3" or not name.endswith(".weight") or name in grouped:
+            continue
+        sname = f"{name[: -len('.weight')]}.weight_scale"
+        if (
+            len(shape) == 2
+            and shape[1] % 32 == 0
+            and by.get(sname) == ("U8", (shape[0], shape[1] // 32))
+        ):
+            grouped[name] = _Item(name, "MXFP8", shape, (name, sname))
+            dropped.add(sname)
     out: list[_Item] = []
     for name, dtype, shape in rows:
         if name in grouped:
@@ -354,6 +366,9 @@ def _map_ent(e: _Ent) -> np.ndarray:
 
 
 def _build(item: _Item, ents: dict[str, _Ent]):
+    if item.dtype == "MXFP8":
+        w, sc = (ents[p] for p in item.parts)
+        return Mxfp8Values(_map_ent(w), _map_ent(sc), item.shape[0], item.shape[1])
     if item.dtype == "U8":
         raise ValueError(f"tensor {item.name!r}: unsupported dtype 'U8'")
     if not item.parts:
@@ -367,7 +382,8 @@ def _build(item: _Item, ents: dict[str, _Ent]):
 
 def _mapped_any(path, only: str | None = None, undecodable: bool = False):
     """Yield (name, dtype, shape, storage) in file order; storage is a read-only memmap
-    (uint16 for BF16) or Nvfp4Values. With ``only``, other tensors are never mapped."""
+    (uint16 for BF16), Nvfp4Values or Mxfp8Values (``only`` ending in .weight also fetches
+    its .weight_scale). With ``only``, other tensors are never mapped."""
     wanted = None
     if only is not None:
         names = {only}
@@ -396,7 +412,7 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
     for name, dtype, shape, st in _mapped_any(path, undecodable=True):
         if st is None:
             yield {"name": name, "dtype": dtype, "shape": list(shape), "error": f"unsupported dtype {dtype!r}"}
-        elif isinstance(st, Nvfp4Values):
+        elif isinstance(st, (Nvfp4Values, Mxfp8Values)):
             yield _stats_chunks(name, dtype, shape, st.size, st.iter_chunks)
         else:
             yield _stats_array(name, dtype, shape, st)
@@ -617,7 +633,7 @@ def read_kurtosis(path: str | os.PathLike[str]) -> Iterator[tuple[tuple[int, ...
             yield shape, _kurtosis_chunks(lambda v=values: (c.astype(np.float64) for c in v.iter_chunks()))
         return
     for _name, dtype, shape, st in _mapped_any(path):
-        if isinstance(st, Nvfp4Values):
+        if isinstance(st, (Nvfp4Values, Mxfp8Values)):
             yield shape, _kurtosis_chunks(st.iter_chunks)
             continue
         n = int(st.size)
@@ -736,11 +752,41 @@ class Nvfp4Values:
         return out if dtype is None else out.astype(dtype)
 
 
+_E8M0 = 2.0 ** (np.arange(256) - 127.0)
+_E8M0[255] = np.nan
+
+
+class Mxfp8Values(Nvfp4Values):
+    """Lazily dequantized MXFP8 weight: E4M3 * 2**(s-127) per 32-column group (255 = NaN).
+
+    Shares the row-chunked API of Nvfp4Values (isinstance checks there cover it)."""
+
+    def __init__(self, codes: np.ndarray, scale: np.ndarray, rows: int, cols: int):
+        self._c = codes.reshape(rows, cols)
+        self._s = scale.reshape(rows, cols // 32)
+        self.rows, self.cols = rows, cols
+        self.size = rows * cols
+        self.shape = (self.size,)
+
+    def _rows(self, r0: int, r1: int) -> np.ndarray:
+        out = _FP8_TABLES["F8_E4M3"][np.asarray(self._c[r0:r1])].astype(np.float64)
+        with np.errstate(all="ignore"):
+            out *= np.repeat(_E8M0[np.asarray(self._s[r0:r1])], 32, axis=1)
+        return out
+
+    def take(self, idx) -> np.ndarray:
+        idx = np.asarray(idx, dtype=np.int64)
+        r, c = np.divmod(idx, self.cols)
+        with np.errstate(all="ignore"):
+            v = _FP8_TABLES["F8_E4M3"][np.asarray(self._c[r, c])] * _E8M0[np.asarray(self._s[r, c >> 5])]
+        return v.astype(np.float32)
+
+
 def count_nonfinite(values: Any) -> int:
     """NaN + ±inf count over the whole tensor, scanned in STATS_CHUNK chunks."""
     if isinstance(values, Bf16Values):
         return values.count_nonfinite()
-    if isinstance(values, (GgufValues, Nvfp4Values)):
+    if isinstance(values, (GgufValues, Nvfp4Values, Mxfp8Values)):
         return values.count_nonfinite()
     bad = 0
     if not isinstance(values, np.ndarray) and not hasattr(values, "__array__"):
@@ -752,7 +798,7 @@ def count_nonfinite(values: Any) -> int:
 
 
 def _lazy_values(dtype: str, storage: np.ndarray):
-    if isinstance(storage, Nvfp4Values):
+    if isinstance(storage, (Nvfp4Values, Mxfp8Values)):
         return storage
     return Bf16Values(storage, dtype) if dtype == "BF16" or dtype in _FP8_TABLES else storage
 
