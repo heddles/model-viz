@@ -337,3 +337,62 @@ def test_fp8_lazy(tmp_path, dt):
         assert isinstance(x, Bf16Values) and x.size == 256
         np.testing.assert_array_equal(x.take([0, 255, 126]), ref[[0, 255, 126]])
         assert count_nonfinite(x) == int((~np.isfinite(ref)).sum())
+
+
+_Q = {"Q4_K": (12, 256, 144), "Q6_K": (14, 256, 210)}
+
+
+def _hybrid_gguf(align=32, align_u64=False, strip_last_pad=False, last_q6k=False):
+    def payload(kind, n):
+        if kind in _Q:
+            _, be, bb = _Q[kind]
+            return np.random.default_rng(n).integers(0, 255, n // be * bb, dtype=np.uint8), _Q[kind][0]
+        if kind == "BF16":
+            return np.zeros(n, dtype="<u2"), 30
+        return np.zeros(n, dtype="<f4"), 0
+
+    spec = [
+        ("token_embd.weight", [512, 8], "Q4_K"),
+        ("blk.0.attn_q.weight", [256, 4], "Q4_K"),
+        ("blk.1.ffn_down.weight", [512, 4], "Q6_K"),
+        ("blk.2.ssm_a", [5], "BF16"),
+        ("blk.2.attn_norm.weight", [7], "F32"),
+        ("blk.2.ffn_down.weight", [256, 2, 3], "Q6_K"),
+        ("blk.2.ffn_down_shexp.weight", [768, 2], "Q6_K"),
+    ]
+    if last_q6k:
+        spec.append(("output.weight", [256, 3], "Q6_K"))
+    tensors = []
+    for name, dims, kind in spec:
+        arr, dt = payload(kind, int(np.prod(dims)))
+        tensors.append((name, dims, dt, arr))
+    akv = _s("general.alignment") + (struct.pack("<IQ", 10, align) if align_u64 else struct.pack("<II", 4, align))
+    pre = _s("a.b") + struct.pack("<I?", 7, True) + _s("a.f") + struct.pack("<Id", 12, 1.5)
+    arr = _s("tok") + struct.pack("<IIQ", 9, 8, 2) + _s("xy") + _s("z")
+    kvs = pre + akv + arr + _s("a.c") + struct.pack("<Id", 12, 2.5)
+    data = build_gguf(tensors, kvs, 5, align=align)
+    if strip_last_pad:
+        data = data[: len(data) - (-len(tensors[-1][3].tobytes()) % align)]
+    return data, tensors
+
+
+@pytest.mark.parametrize("align", [32, 64])
+@pytest.mark.parametrize("u64", [False, True])
+@pytest.mark.parametrize("strip", [False, True])
+@pytest.mark.parametrize("last_q6k", [False, True])
+def test_hybrid_gguf_layouts(tmp_path, align, u64, strip, last_q6k):
+    data, tensors = _hybrid_gguf(align, u64, strip, last_q6k)
+    p = tmp_path / "h.gguf"
+    p.write_bytes(data)
+    rows = list(read_gguf(p))
+    assert [r["name"] for r in rows] == [t[0] for t in tensors]
+    for r, t in zip(rows, tensors):
+        assert r["shape"] == list(reversed(t[1]))
+
+
+def test_hybrid_gguf_truncated_still_raises(tmp_path):
+    data, tensors = _hybrid_gguf(strip_last_pad=True, last_q6k=True)
+    p = tmp_path / "t.gguf"
+    p.write_bytes(data[:-1])
+    with pytest.raises(ValueError, match="past end of file"):
+        list(read_gguf(p))
