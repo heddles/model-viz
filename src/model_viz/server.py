@@ -24,6 +24,7 @@ from model_viz.terrain import cell_detail, model_terrain, terrain_diff
 from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, ids_for_paths, mantel_rows, read_benchmarks
 from model_viz.readers import (
+    UnsupportedDtype,
     gguf_tensor_count,
     read_gguf,
     read_tensor,
@@ -491,6 +492,8 @@ def h_shape(handler: "Handler", m: re.Match) -> tuple[int, object]:
     for name in names:
         try:
             found = read_tensor(path, name)
+        except UnsupportedDtype as exc:
+            raise ApiError(422, str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise _read_error(mid, path, exc) from exc
         if found is None:
@@ -542,6 +545,8 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
     if png is None:
         try:
             found = read_tensor(path, name)
+        except UnsupportedDtype as exc:
+            raise ApiError(422, str(exc)) from exc
         except (ValueError, OSError) as exc:
             raise _read_error(mid, path, exc) from exc
         if found is None:
