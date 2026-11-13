@@ -159,6 +159,19 @@ def _stats_chunks(
     return TensorStats(name, dtype, shape, mean, std, norm, zero, bad).to_dict()
 
 
+class UnsupportedDtype(ValueError):
+    """A valid tensor whose dtype this viewer cannot decode."""
+
+
+def is_decodable(dtype: str) -> bool:
+    return dtype in _DTYPES or dtype == "NVFP4"
+
+
+def _item_ok(item) -> bool:
+    """Decodable as listed: an NVFP4 group, or a plain decodable dtype (bare U8 is not)."""
+    return bool(item.parts) or (item.dtype != "U8" and is_decodable(item.dtype))
+
+
 def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], int, int]]:
     prefix = f.read(8)
     if len(prefix) != 8:
@@ -185,7 +198,7 @@ def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], in
         dtype = info.get("dtype")
         shape = info.get("shape")
         offsets = info.get("data_offsets")
-        if not isinstance(dtype, str) or dtype not in _DTYPES:
+        if not isinstance(dtype, str):
             raise ValueError(f"tensor {name!r}: unsupported dtype {dtype!r}")
         if (
             not isinstance(shape, list)
@@ -201,8 +214,8 @@ def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], in
         start, end = offsets
         if start < 0 or end < start or end > data_size:
             raise ValueError(f"tensor {name!r}: data_offsets {offsets} outside file data")
-        expected = math.prod(shape) * _DTYPES[dtype][0]
-        if end - start != expected:
+        expected = math.prod(shape) * _DTYPES[dtype][0] if dtype in _DTYPES else None
+        if expected is not None and end - start != expected:
             raise ValueError(
                 f"tensor {name!r}: data size {end - start} does not match shape/dtype ({expected})"
             )
@@ -367,7 +380,7 @@ def _build(item: _Item, ents: dict[str, _Ent]):
     return Nvfp4Values(_map_ent(packed), _map_ent(scale), factor, item.shape[0], item.shape[1])
 
 
-def _mapped_any(path, only: str | None = None):
+def _mapped_any(path, only: str | None = None, undecodable: bool = False):
     """Yield (name, dtype, shape, storage) in file order; storage is a read-only memmap
     (uint16 for BF16), Nvfp4Values or Mxfp8Values (``only`` ending in .weight also fetches
     its .weight_scale). With ``only``, other tensors are never mapped."""
@@ -384,6 +397,10 @@ def _mapped_any(path, only: str | None = None):
     for item in _group([(e.name, e.dtype, e.shape) for e in ents]):
         if only is not None and item.name != only:
             continue
+        if not _item_ok(item):
+            if undecodable:
+                yield item.name, item.dtype, item.shape, None
+            continue
         yield item.name, item.dtype, item.shape, _build(item, by)
 
 
@@ -392,8 +409,10 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
 
     Raises ValueError for malformed or unsafe files.
     """
-    for name, dtype, shape, st in _mapped_any(path):
-        if isinstance(st, (Nvfp4Values, Mxfp8Values)):
+    for name, dtype, shape, st in _mapped_any(path, undecodable=True):
+        if st is None:
+            yield {"name": name, "dtype": dtype, "shape": list(shape), "error": f"unsupported dtype {dtype!r}"}
+        elif isinstance(st, (Nvfp4Values, Mxfp8Values)):
             yield _stats_chunks(name, dtype, shape, st.size, st.iter_chunks)
         else:
             yield _stats_array(name, dtype, shape, st)
@@ -799,6 +818,18 @@ def read_tensor(path: str | os.PathLike[str], name: str) -> tuple[tuple[int, ...
     gen = _mapped_any(path, only=name)
     for _, dtype, shape, st in gen:
         return shape, _lazy_values(dtype, st)
+    bad = _undecodable_dtype(path, name)
+    if bad is not None:
+        raise UnsupportedDtype(f"tensor {name!r} has unsupported dtype {bad!r}")
+    return None
+
+
+def _undecodable_dtype(path, name: str) -> str | None:
+    if Path(path).suffix == ".gguf":
+        return None
+    for item in _grouped_headers(path):
+        if item.name == name and not _item_ok(item):
+            return item.dtype
     return None
 
 
@@ -813,9 +844,15 @@ def tensor_names(path: str | os.PathLike[str]) -> list[str]:
     return [h[0] for h in tensor_headers(path)]
 
 
-def tensor_headers(path: str | os.PathLike[str]) -> list[tuple[str, str, tuple[int, ...]]]:
+def tensor_headers(
+    path: str | os.PathLike[str], decodable_only: bool = False
+) -> list[tuple[str, str, tuple[int, ...]]]:
     """(name, dtype, shape) in file order, from the header only. Raises ValueError/OSError."""
     if Path(path).suffix == ".gguf":
         with Path(path).open("rb") as f:
             return [(e[0], e[1], tuple(e[2])) for e in _parse_gguf(f, os.fstat(f.fileno()).st_size)[0]]
-    return [(i.name, i.dtype, i.shape) for i in _grouped_headers(path)]
+    return [
+        (i.name, i.dtype, i.shape)
+        for i in _grouped_headers(path)
+        if not decodable_only or _item_ok(i)
+    ]

@@ -127,8 +127,8 @@ def test_plain_fp8_without_scale(tmp_path):
             np.testing.assert_allclose(flat(v), exp)
         else:
             assert tensor_headers(f)[0] == ("m.weight", "F8_E4M3", (ROWS, COLS))
-            with pytest.raises(ValueError, match="unsupported dtype"):
-                list(read_safetensors(f))
+            recs = list(read_safetensors(f))
+            assert any("unsupported dtype" in r.get("error", "") for r in recs)
 
 
 def test_only_filter_fetches_scale(tmp_path):
