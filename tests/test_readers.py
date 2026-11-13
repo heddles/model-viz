@@ -376,6 +376,11 @@ def _hybrid_gguf(align=32, align_u64=False, strip_last_pad=False, last_q6k=False
     return data, tensors
 
 
+# Issue #160 finding: NOT reproduced; these are guards, not a fix. Ruled out by reading
+# _parse_gguf: data_base uses the logical f.tell() (buffered reads do not skew it), Q4_K/Q6_K
+# block sizes (144/210 bytes per 256) match ggml, N-D shapes multiply correctly, and the
+# alignment/trailing-pad/Q6_K-last layouts below parse. Unverified: whether the real file is
+# truncated (an incomplete download gives exactly this error) or its dtype differs.
 @pytest.mark.parametrize("align", [32, 64])
 @pytest.mark.parametrize("u64", [False, True])
 @pytest.mark.parametrize("strip", [False, True])
