@@ -12,7 +12,7 @@ from model_viz.terrain import counted_tensors, model_terrain
 def _header_total(path) -> int | None:
     """Counted tensors from the header alone; None when the header cannot be read."""
     try:
-        return len(counted_tensors(tensor_headers(path)))
+        return len(counted_tensors(tensor_headers(path, decodable_only=True)))
     except (ValueError, OSError):
         return None
 

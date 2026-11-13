@@ -77,12 +77,6 @@ def test_overlapping_offsets(tmp_path):
         list(read_safetensors(p))
 
 
-def test_unsupported_dtype(tmp_path):
-    p = write_st(tmp_path / "d.safetensors", [("t", "F8_E4M3FNUZ", [2], b"\0\0")])
-    with pytest.raises(ValueError, match="F8_E4M3FNUZ"):
-        list(read_safetensors(p))
-
-
 def test_generator_and_json(tmp_path):
     import inspect
     assert inspect.isgeneratorfunction(read_safetensors)
@@ -401,3 +395,66 @@ def test_hybrid_gguf_truncated_still_raises(tmp_path):
     p.write_bytes(data[:-1])
     with pytest.raises(ValueError, match="past end of file"):
         list(read_gguf(p))
+
+
+# --- undecodable dtype (issue 162) ---
+def _u16(tmp_path, name="u.safetensors"):
+    from goal.synth import write_safetensors_raw
+    p = tmp_path / name
+    write_safetensors_raw(p, [("ok", "F32", (4, 4), np.arange(16, dtype="<f4").tobytes()),
+                              ("odd", "U16", (8,), struct.pack("<8H", *range(8)))])
+    return p
+
+
+def test_undecodable_row_and_skips(tmp_path):
+    from model_viz.readers import UnsupportedDtype, safetensors_tensor_count, tensor_headers, read_kurtosis
+    p = _u16(tmp_path)
+    rows = list(read_safetensors(p))
+    assert "mean" in rows[0] and rows[0]["name"] == "ok"
+    assert set(rows[1]) == {"name", "dtype", "shape", "error"}
+    assert rows[1]["dtype"] == "U16" and rows[1]["shape"] == [8]
+    assert safetensors_tensor_count(p) == 2
+    assert [n for n, _, _ in read_values(p)] == ["ok"]
+    assert len(list(read_kurtosis(p))) == 1
+    with pytest.raises(UnsupportedDtype):
+        read_tensor(p, "odd")
+    assert read_tensor(p, "ok") is not None and read_tensor(p, "nope") is None
+    assert len(tensor_headers(p)) == 2
+    assert [h[0] for h in tensor_headers(p, decodable_only=True)] == ["ok"]
+
+
+def test_undecodable_sharded(tmp_path):
+    p = _u16(tmp_path, "s1.safetensors")
+    idx = tmp_path / "model.safetensors.index.json"
+    idx.write_text(json.dumps({"weight_map": {"ok": "s1.safetensors", "odd": "s1.safetensors"}}))
+    assert any("error" in r for r in read_safetensors(idx))
+
+
+def test_undecodable_corrupt_still_rejected(tmp_path):
+    two = struct.pack("<8H", *range(8))
+    p = write_st(tmp_path / "a.safetensors", [("t", "U16", [8], two)],
+                 header_override=lambda h: h.update(t={"dtype": "U16", "shape": [8], "data_offsets": [0, 99]}))
+    with pytest.raises(ValueError):
+        list(read_safetensors(p))
+    p = write_st(tmp_path / "b.safetensors", [("t", "U16", [8], two)],
+                 header_override=lambda h: h.update(u={"dtype": "U16", "shape": [4], "data_offsets": [8, 16]}))
+    with pytest.raises(ValueError):
+        list(read_safetensors(p))
+    p = write_st(tmp_path / "c.safetensors", [("t", "F32", [8], two)])
+    with pytest.raises(ValueError):
+        list(read_safetensors(p))
+
+
+def test_ungrouped_u8_is_undecodable_row(tmp_path):
+    from goal.synth import write_safetensors_raw
+    from model_viz.readers import UnsupportedDtype, tensor_headers
+    p = tmp_path / "u8.safetensors"
+    write_safetensors_raw(p, [("ok", "F32", (4, 4), np.arange(16, dtype="<f4").tobytes()),
+                              ("m.csf32_a", "U8", (4, 4), bytes(16))])
+    rows = list(read_safetensors(p))
+    assert "mean" in rows[0]
+    assert rows[1]["dtype"] == "U8" and "error" in rows[1]
+    assert [h[0] for h in tensor_headers(p, decodable_only=True)] == ["ok"]
+    assert [n for n, _, _ in read_values(p)] == ["ok"]
+    with pytest.raises(UnsupportedDtype):
+        read_tensor(p, "m.csf32_a")

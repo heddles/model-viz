@@ -1350,3 +1350,66 @@ def test_layer_first_value_wins(tmp_path):
         srv.shutdown()
         srv.server_close()
         t.join(5)
+
+
+# --- undecodable dtype (issue 162) ---
+def _undec_dir(d):
+    from goal.synth import write_safetensors_raw
+    write_safetensors_raw(d / "m.safetensors", [
+        ("ok", "F32", (2, 2), np.arange(4, dtype="<f4").tobytes()),
+        ("odd", "U16", (8,), struct.pack("<8H", *range(8)))])
+    bad = json.dumps({"t": {"dtype": "U16", "shape": [8], "data_offsets": [0, 99]}}).encode()
+    (d / "corrupt.safetensors").write_bytes(struct.pack("<Q", len(bad)) + bad + b"\0" * 16)
+
+
+def test_undecodable_endpoints(tmp_path):
+    d = tmp_path / "models"
+    d.mkdir()
+    _undec_dir(d)
+    cache = tmp_path / "cache"
+    for _ in range(2):  # second round: fresh server, same disk cache
+        srv = make_server(d, 0, cache_dir=cache)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            for _ in range(2):
+                st, rows, _h = req(base + "/api/models/m/tensors")
+                assert st == 200
+                assert "mean" in rows[0]
+                assert set(rows[1]) == {"name", "dtype", "shape", "error"}
+            st, models, _h = req(base + "/api/models")
+            m = next(x for x in models if x["id"] == "m")
+            assert "error" not in m and m["tensor_count"] == 2
+            c = next(x for x in models if x["id"] == "corrupt")
+            assert "error" in c
+            assert req(base + "/api/models/corrupt/tensors")[0] == 422
+            st, shape, _h = req(base + "/api/models/m/shape")
+            assert st == 200 and "odd" not in json.dumps(shape)
+            assert 400 <= req(base + "/api/models/m/shape?tensor=odd")[0] < 500
+            assert 400 <= req(base + "/api/models/m/render.png?tensor=odd")[0] < 500
+            with urllib.request.urlopen(base + "/api/models/m/render.png?tensor=ok") as r:
+                assert r.read(4) == b"\x89PNG"
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_undecodable_fingerprint_terrain_analysis(tmp_path):
+    from goal.synth import write_safetensors_raw
+    from model_viz.fingerprint import model_fingerprint
+    from model_viz.terrain import model_terrain
+    from model_viz.jobs import counted_tensors
+    from model_viz.readers import tensor_headers
+    from tests.test_terrain import hf
+    named = hf()
+    ents = [(n, "F32", a.shape, np.asarray(a, "<f4").tobytes()) for n, a in named]
+    plain, odd = tmp_path / "p.safetensors", tmp_path / "o.safetensors"
+    write_safetensors_raw(plain, ents)
+    write_safetensors_raw(odd, ents[:3] + [("model.layers.0.mlp.up_proj.weight", "U16", (16, 8), b"\0" * 256)] + ents[3:])
+    assert model_fingerprint(odd) == model_fingerprint(plain)
+    assert model_terrain(odd) == model_terrain(plain)
+    assert len(counted_tensors(tensor_headers(odd, decodable_only=True))) == len(counted_tensors(tensor_headers(plain)))
+    from model_viz.analysis import _model_summary
+    d_odd, n_odd = _model_summary(odd)
+    d_plain, n_plain = _model_summary(plain)
+    assert d_odd and d_odd == d_plain and n_odd == n_plain

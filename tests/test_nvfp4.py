@@ -245,8 +245,8 @@ def test_missing_scale_is_per_tensor_error(tmp_path, kind):
         bad = "m.weight"
     names = tensor_names(f)
     assert bad in names and "ln.weight" in names
-    with pytest.raises(ValueError, match=bad):
-        list(read_safetensors(f))
+    rows = {r["name"]: r for r in read_safetensors(f)}
+    assert "error" in rows[bad] and "error" not in rows["ln.weight"]
     with pytest.raises(ValueError, match="unsupported dtype"):
         read_tensor(f, bad)
 
@@ -257,15 +257,15 @@ def test_bad_scale_shape_not_grouped(tmp_path):
     write(f, [("m.weight", "U8", (ROWS, COLS // 2), p),
               ("m.weight_scale", "F8_E4M3", (ROWS, 3), bytes(ROWS * 3)),
               ("m.weight_scale_2", "F32", (), f32(1.0))])
-    with pytest.raises(ValueError, match="unsupported dtype"):
-        list(read_safetensors(f))
+    rows = list(read_safetensors(f))
+    assert any("error" in r for r in rows)
 
 
 def test_plain_u8_still_unsupported(tmp_path):
     f = tmp_path / "x.safetensors"
     write(f, [("w", "U8", (4,), b"abcd")])
-    with pytest.raises(ValueError, match="unsupported dtype"):
-        list(read_safetensors(f))
+    rows = list(read_safetensors(f))
+    assert any("error" in r for r in rows)
 
 
 def test_big_tensor_streams(tmp_path):
