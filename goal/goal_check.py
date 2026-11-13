@@ -13,11 +13,13 @@ every outcome passes.
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import math
 import os
 import random
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -139,6 +141,60 @@ def make_extra_models(d: Path) -> dict:
     synth.write_family_gguf(d / "fam_a_q4.gguf", a, "Q4_0")
     synth.write_family_safetensors(d / "fam_a10.safetensors", synth.scaled(a, 10.0))
     synth.write_family_safetensors(d / "fam_b.safetensors", synth.family_weights(777))
+    # G31: NVFP4, the same packed weights and group scales stored the compressed-tensors way
+    # (weight_packed, divide by weight_global_scale) and the ModelOpt way (U8 weight, multiply by
+    # weight_scale_2). The two global scales differ, so mixing the conventions changes the stats.
+    frng, FIX["nvfp4"] = random.Random(2468), {}
+    rows, cols = 8, 64
+    packed = bytes(frng.randrange(256) for _ in range(rows * cols // 2))
+    scales = bytes((frng.randrange(5, 10) << 3) | frng.randrange(8) for _ in range(rows * cols // 16))
+    gscale = struct.pack("<f", 4.0)
+    m_ct, m_mo = "ct.layers.0.mlp.down_proj", "mo.layers.0.mlp.down_proj"
+    synth.write_safetensors_raw(d / "nvfp4.safetensors", [
+        (f"{m_ct}.weight_packed", "U8", (rows, cols // 2), packed),
+        (f"{m_ct}.weight_scale", "F8_E4M3", (rows, cols // 16), scales),
+        (f"{m_ct}.weight_global_scale", "F32", (1,), gscale),
+        (f"{m_ct}.input_global_scale", "F32", (1,), struct.pack("<f", 2.0)),
+        (f"{m_mo}.weight", "U8", (rows, cols // 2), packed),
+        (f"{m_mo}.weight_scale", "F8_E4M3", (rows, cols // 16), scales),
+        (f"{m_mo}.weight_scale_2", "F32", (), gscale),
+        ("ln.weight", "F32", (cols,), synth.enc_f32([1.0 + 0.01 * i for i in range(cols)])),
+    ])
+    FIX["nvfp4"][f"{m_ct}.weight"] = stats_of(synth.nvfp4_values(packed, scales, rows, cols, 1 / 4.0))
+    FIX["nvfp4"][f"{m_mo}.weight"] = stats_of(synth.nvfp4_values(packed, scales, rows, cols, 4.0))
+    # G32: MXFP8, FP8 E4M3 weights with one E8M0 scale byte per 32 inputs (ModelOpt layout).
+    codes = bytes(frng.choice([c for c in range(256) if c & 0x7F != 0x7F]) for _ in range(rows * cols))
+    escales = bytes(frng.randrange(118, 128) for _ in range(rows * cols // 32))
+    synth.write_safetensors_raw(d / "mxfp8.safetensors", [
+        ("mx.layers.0.mlp.up_proj.weight", "F8_E4M3", (rows, cols), codes),
+        ("mx.layers.0.mlp.up_proj.weight_scale", "U8", (rows, cols // 32), escales),
+    ])
+    FIX["mxfp8"] = {"mx.layers.0.mlp.up_proj.weight": stats_of(synth.mxfp8_values(codes, escales, rows, cols))}
+    # G33: a well-formed file with one tensor the server does not decode (U16 integer data).
+    synth.write_safetensors_raw(d / "partial.safetensors", [
+        ("p.ok.weight", "F32", (4, 4), synth.enc_f32([0.1 * i for i in range(16)])),
+        ("p.odd.codes", "U16", (8,), struct.pack("<8H", *range(8))),
+    ])
+    FIX["partial_ok"] = stats_of([0.1 * i for i in range(16)])
+    # G34: a sharded checkpoint whose index names a shard in a subdirectory and a shard that is
+    # missing, as real Hugging Face repos do; and one whose index points outside the directory.
+    (d / "sub").mkdir(exist_ok=True)
+    srng = random.Random(97)
+    deep = {"deep-00001-of-00003.safetensors": ["d.a.weight"], "sub/deep-extra.safetensors": ["d.b.weight"],
+            "deep-00003-of-00003.safetensors": ["d.c.weight"]}
+    FIX["deep"] = {}
+    for fname, names in deep.items():
+        vals = {n: [srng.gauss(0, 0.05) for _ in range(16)] for n in names}
+        if fname != "deep-00003-of-00003.safetensors":  # the missing shard
+            write_safetensors(d / fname, {n: ((4, 4), v) for n, v in vals.items()})
+            FIX["deep"].update({n: stats_of(v) for n, v in vals.items()})
+    (d / "deep.safetensors.index.json").write_text(json.dumps(
+        {"metadata": {}, "weight_map": {n: f for f, ns in deep.items() for n in ns}}))
+    outside = Path(tempfile.mkdtemp(dir=d.parent))  # a real file the index tries to reach
+    atexit.register(shutil.rmtree, outside, True)
+    write_safetensors(outside / "outside.safetensors", {"e.weight": ((2, 2), [1.0, 2.0, 3.0, 4.0])})
+    (d / "esc.safetensors.index.json").write_text(json.dumps(
+        {"metadata": {}, "weight_map": {"e.weight": f"../{outside.name}/outside.safetensors"}}))
     # G25: a model with one known ridge and one known step.
     synth.write_family_safetensors(d / "feat.safetensors", feature_weights())
     # G22-G23: N_CORR models. bench_k follows the tail weight (kurtosis); bench_size follows
@@ -464,6 +520,66 @@ def g16(base, w):
         need(name in rows, f"fp8: tensor {name} missing")
         need(rows[name]["dtype"] == dtype, f"{name}: dtype {rows[name]['dtype']!r}, expected {dtype!r}")
         close_stats(rows[name], exp, f"{name} ({dtype})")
+
+
+def g31(base, w):
+    rows = tensor_rows(base, "nvfp4")
+    for name, exp in FIX["nvfp4"].items():
+        need(name in rows, f"nvfp4: no row {name!r} (the packed weight and its scales are one tensor); rows: {sorted(rows)}")
+        need(rows[name]["dtype"] == "NVFP4", f"{name}: dtype {rows[name]['dtype']!r}, expected 'NVFP4'")
+        need(rows[name]["shape"] == [8, 64], f"{name}: shape {rows[name]['shape']}, expected the unpacked [8, 64]")
+        close_stats(rows[name], exp, f"{name} (NVFP4)")
+    folded = [n for n in rows if n.endswith((".weight_packed", ".weight_scale", ".weight_global_scale", ".weight_scale_2"))]
+    need(not folded, f"nvfp4: scale or packed tensors listed on their own: {folded}")
+    need("ct.layers.0.mlp.down_proj.input_global_scale" in rows and "ln.weight" in rows,
+         "nvfp4: tensors that are not part of a packed weight must still be listed")
+    shaped = {t["name"] for t in get(base, "/api/models/nvfp4/shape")["tensors"]}
+    need(set(FIX["nvfp4"]) <= shaped, f"nvfp4: no shape for the NVFP4 weights ({sorted(shaped)})")
+
+
+def g32(base, w):
+    rows = tensor_rows(base, "mxfp8")
+    for name, exp in FIX["mxfp8"].items():
+        need(name in rows, f"mxfp8: no row {name!r}; rows: {sorted(rows)}")
+        need(rows[name]["dtype"] == "MXFP8", f"{name}: dtype {rows[name]['dtype']!r}, expected 'MXFP8'")
+        close_stats(rows[name], exp, f"{name} (MXFP8)")
+    need(not [n for n in rows if n.endswith(".weight_scale")], "mxfp8: the E8M0 scale tensor is listed on its own")
+
+
+def g33(base, w):
+    ids = {m.get("id"): m for m in get(base, "/api/models")}
+    need("partial" in ids, "a file with one undecodable tensor is not listed")
+    need(not ids["partial"].get("error"), f"partial: the whole model is an error ({ids['partial'].get('error')!r}); one tensor should be")
+    need(ids["partial"].get("tensor_count") == 2, f"partial: tensor_count {ids['partial'].get('tensor_count')}, expected 2")
+    rows = tensor_rows(base, "partial")
+    need("p.odd.codes" in rows and rows["p.odd.codes"].get("error"), "partial: the U16 tensor is not listed with an 'error'")
+    need(rows["p.odd.codes"].get("dtype") == "U16", f"partial: dtype {rows['p.odd.codes'].get('dtype')!r}, expected the stored 'U16'")
+    need("p.ok.weight" in rows and not rows["p.ok.weight"].get("error"), "partial: the decodable tensor is missing or has an error")
+    close_stats(rows["p.ok.weight"], FIX["partial_ok"], "p.ok.weight")
+    shaped = {t["name"] for t in get(base, "/api/models/partial/shape")["tensors"]}
+    need("p.ok.weight" in shaped, "partial: /shape fails or drops the decodable tensor")
+    _, ctype, body = get(base, "/api/models/partial/render.png?tensor=p.ok.weight", raw=True)
+    need("image/png" in ctype and body[:4] == b"\x89PNG", "partial: the decodable tensor does not render")
+    get(base, "/api/models/partial/render.png?tensor=p.odd.codes", ok=tuple(range(400, 500)), raw=True)
+
+
+def g34(base, w):
+    ids = {m.get("id"): m for m in get(base, "/api/models")}
+    need("deep" in ids, "a sharded checkpoint with a shard in a subdirectory and a missing shard is not listed as 'deep'")
+    need(not ids["deep"].get("error"), f"deep: the whole model is an error ({ids['deep'].get('error')!r}); the missing shard's tensors should be")
+    need(ids["deep"].get("tensor_count") == 3, f"deep: tensor_count {ids['deep'].get('tensor_count')}, expected 3 (from the index)")
+    stray = [i for i in ids if str(i).startswith("deep-") or str(i) in ("deep-extra", "sub/deep-extra")]
+    need(not stray, f"shard files are listed as models: {stray}")
+    rows = tensor_rows(base, "deep")
+    for name, exp in FIX["deep"].items():
+        need(name in rows and not rows[name].get("error"), f"deep: {name} missing or an error: {rows.get(name)}")
+        close_stats(rows[name], exp, f"deep {name}")
+    need("d.c.weight" in rows and "missing" in str(rows["d.c.weight"].get("error", "")).lower(),
+         f"deep: the tensor in the missing shard should be listed with an error naming the missing shard: {rows.get('d.c.weight')}")
+    if "esc" in ids:
+        need(ids["esc"].get("error"), "esc: an index naming ../outside.safetensors was accepted")
+        get(base, "/api/models/esc/tensors", ok=tuple(range(400, 500)))
+    need(len(get(base, "/api/models")) >= len(STDS), "server stopped listing models after a hostile index")
 
 
 FP_ROLES = {"embed", "norm", "attn_q", "attn_k", "attn_v", "attn_o", "ffn_gate", "ffn_up", "ffn_down", "output", "other"}
@@ -1104,6 +1220,10 @@ OUTCOMES = [
     ("G28", "terrain carries per-channel norm gains and their ridges", g28),
     ("G29", "two terrains on one grid differenced cell by cell", g29),
     ("G30", "guide and findings say what features mean, with confidence and sources", g30),
+    ("G31", "NVFP4 safetensors (compressed-tensors and ModelOpt) are dequantized", g31),
+    ("G32", "MXFP8 safetensors are dequantized", g32),
+    ("G33", "an undecodable tensor is an error on that tensor, not on the model", g33),
+    ("G34", "sharded checkpoints with shards in subdirectories or missing shards are one model", g34),
 ]
 
 

@@ -112,6 +112,52 @@ FP8 = {
 }
 
 
+# ---------------------------------------------------------------- NVFP4 and MXFP8 (safetensors)
+# Reference decoders written from the formats (checked 2026-11-13 against compressed-tensors
+# compressors/nvfp4 and its ModelOpt converter, and the OCP Microscaling spec v1.0):
+# - FP4 E2M1: bit 3 is the sign, bits 0-2 index E2M1 below. Two values per byte, the LOW nibble
+#   first: column 2k is byte k's low nibble, column 2k+1 its high nibble.
+# - NVFP4 groups 16 consecutive values along the last (input) axis; each group has one FP8 E4M3
+#   scale. compressed-tensors divides by `weight_global_scale`; ModelOpt multiplies by
+#   `weight_scale_2`.
+# - MXFP8 groups 32 values along the last axis; each group has one E8M0 scale byte s, worth
+#   2 ** (s - 127) (255 is NaN).
+E2M1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+
+
+def dec_e4m3(code: int) -> float:
+    sign = -1.0 if code & 0x80 else 1.0
+    e, m = (code >> 3) & 0xF, code & 0x7
+    if e == 0xF and m == 0x7:
+        return math.nan
+    if e == 0:
+        return sign * m * 2.0 ** -9
+    return sign * (1 + m / 8) * 2.0 ** (e - 7)
+
+
+def dec_fp4_packed(packed: bytes, rows: int, cols: int) -> list[float]:
+    """rows x cols FP4 values (unscaled), row-major, from rows x cols/2 bytes."""
+    out = []
+    for byte in packed[: rows * cols // 2]:
+        for nib in (byte & 0x0F, byte >> 4):
+            out.append((-1.0 if nib & 0x8 else 1.0) * E2M1[nib & 0x7])
+    return out
+
+
+def nvfp4_values(packed: bytes, scales: bytes, rows: int, cols: int, factor: float) -> list[float]:
+    """Dequantized NVFP4: FP4 value * E4M3 group scale * factor (1/global or scale_2)."""
+    q = dec_fp4_packed(packed, rows, cols)
+    groups = cols // 16
+    return [q[r * cols + c] * dec_e4m3(scales[r * groups + c // 16]) * factor
+            for r in range(rows) for c in range(cols)]
+
+
+def mxfp8_values(codes: bytes, scales: bytes, rows: int, cols: int) -> list[float]:
+    groups = cols // 32
+    return [dec_e4m3(codes[r * cols + c]) * 2.0 ** (scales[r * groups + c // 32] - 127)
+            for r in range(rows) for c in range(cols)]
+
+
 # ---------------------------------------------------------------- file writers
 def write_safetensors_raw(path: Path, entries: list[tuple[str, str, tuple[int, ...], bytes]]) -> None:
     """entries: (name, safetensors dtype, shape, raw bytes), in file order."""

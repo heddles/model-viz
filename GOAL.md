@@ -157,8 +157,16 @@ confidence label.
   The `dtype` reported is the stored type; statistics and shapes use the dequantized values.
 - GGUF: F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, and the K-quants Q2_K to Q6_K (a real
   `Q4_K_M` file mixes F32, Q4_K, Q6_K, Q8_0 and BF16, as Nemotron-3.5-Bolt does), then the IQ types.
-- safetensors: BF16, F16, F8_E4M3, F8_E5M2, then NVFP4 (packed U8 weights with FP8 block scales
-  and a global scale, as in GLM-5.3 FP4 checkpoints).
+- safetensors: BF16, F16, F8_E4M3, F8_E5M2, NVFP4 and MXFP8. NVFP4 is packed 4-bit weights
+  with an FP8 scale per 16 values and a global scale, stored two ways: compressed-tensors (the
+  maintainer's laguna-s-nvfp4) and NVIDIA ModelOpt. MXFP8 is FP8 weights with a power-of-two
+  scale per 32 values (the MXFP8 layers of the maintainer's GLM-5.3-Flash-FP4). Today two of
+  the maintainer's five local models do not open at all.
+- **One bad tensor does not sink a model.** A tensor stored in an encoding nobody documents
+  (GLM-5.3-Flash-FP4-Local keeps some scales in `*.csf32_*` tensors), or in a shard that is
+  missing, is reported on that tensor. The rest of the model opens, draws and compares.
+- Sharded checkpoints as Hugging Face ships them: shards may sit in a subdirectory
+  (`tensors/native-QB.safetensors`), and a missing shard costs its tensors, not the model.
 - A model larger than RAM works: one tensor at a time, chunked or sampled reads, no full
   dequantization of a huge embedding just to draw it. Results are cached on disk, keyed by the
   file's signature, so fingerprinting a big model is paid once.
@@ -213,9 +221,14 @@ below. Each outcome has an id; the check prints one `PASS` or `FAIL` line per ou
 | G28 | The terrain carries the per-channel norm gains of each layer, with their ridges |
 | G29 | Two terrains on the same grid can be differenced cell by cell |
 | G30 | The guide and the findings say what each feature means, with confidence labels and sources |
+| G31 | NVFP4 safetensors weights are dequantized, in both the compressed-tensors and the ModelOpt layout |
+| G32 | MXFP8 safetensors weights are dequantized |
+| G33 | A tensor the server cannot decode is an error on that tensor; the rest of the model works |
+| G34 | A sharded checkpoint with shards in a subdirectory, or with a missing shard, is still one model |
 
 Build in this order: G15-G16, then G17-G18, then G19-G21, then G22-G23, then G24-G26, then
-G27-G30. Each step consumes the one before it: the terrain and the fingerprint read the same
+G27-G30, then G33, G31-G32 and G34. G33 comes first of the last four: a missing shard (G34) and
+a scale in an unknown encoding are both "one tensor fails, the model opens". Each step consumes the one before it: the terrain and the fingerprint read the same
 per-channel norms, and the analysis uses both. G24 comes first of G24-G26: nobody learns from a
 page that does not load. G30 comes last of G27-G30: its explanations point at the evidence
 G27-G29 add.
@@ -245,6 +258,39 @@ HTTP on `127.0.0.1:PORT`. A model's **id** is its file name without the extensio
   `{"weight_map": {tensor: shard file}}`) next to its `*-NNNNN-of-MMMMM.safetensors` shards.
   It is one model with id `<name>`; its tensors are in shard order, then file order within a
   shard. The shard files are not listed as models.
+  - A shard may be named by a relative path into a subdirectory (`tensors/x.safetensors`). A
+    path that is absolute, contains `..`, or resolves outside the index's directory (through a
+    symlink, too) makes the whole index an error, as before.
+  - A shard that is missing does not make the model an error: `tensor_count` still counts every
+    tensor in `weight_map`, and each tensor of the missing shard is listed with an `error` that
+    names the missing file.
+- **Undecodable tensors.** A tensor in a well-formed file that the server cannot decode (a
+  dtype it does not support, such as integer `U16` data, or a packed weight whose scales it
+  cannot read) is listed in `/tensors` with `"error"` and its stored `dtype` and `shape`, and no
+  statistics. The model itself is not an error, and its `tensor_count` includes the tensor.
+  `/shape`, the fingerprint and the terrain skip it; `render.png` of it answers 4xx. A corrupt
+  file (bad header, data out of bounds) is still rejected as a whole (G7).
+- **NVFP4** (safetensors). For a module `<m>`, either layout is one tensor `<m>.weight` with
+  `dtype` `"NVFP4"` and the unpacked shape `[out, in]`:
+  - compressed-tensors: `<m>.weight_packed` (U8, `[out, in/2]`), `<m>.weight_scale` (F8_E4M3,
+    `[out, in/16]`), `<m>.weight_global_scale` (F32, one value); `factor = 1 / global_scale`.
+  - ModelOpt: `<m>.weight` (U8, `[out, in/2]`) with `<m>.weight_scale` (F8_E4M3, `[out, in/16]`)
+    and `<m>.weight_scale_2` (F32, one value); `factor = weight_scale_2`.
+  - Value `[r][c]`: take byte `[r][c // 2]`, its low 4 bits when `c` is even and its high 4 bits
+    when odd. Bit 3 is the sign; bits 0-2 index the FP4 E2M1 magnitudes `0, 0.5, 1, 1.5, 2, 3, 4,
+    6`. Multiply by the E4M3 scale `[r][c // 16]` and by `factor`.
+  - The scale tensors used to decode the weight are not listed on their own. Other tensors next
+    to it (`input_global_scale`, `input_scale`, `k_scale`) are listed as they are.
+- **MXFP8** (safetensors): `<m>.weight` (F8_E4M3, `[out, in]`) next to `<m>.weight_scale` (U8,
+  `[out, in/32]`) is one tensor `<m>.weight` with `dtype` `"MXFP8"`; value `[r][c]` is the E4M3
+  value times `2 ** (s - 127)`, where `s` is scale byte `[r][c // 32]` (E8M0; 255 is NaN). The
+  scale tensor is not listed on its own. An F8_E4M3 tensor without such a scale is plain FP8 (G16).
+- Sources for the two formats, checked on 2026-11-13: compressed-tensors
+  (`compressors/nvfp4/helpers.py` `unpack_fp4_from_uint8`, `quantization/lifecycle/forward.py`
+  `_dequantize`), its ModelOpt converter (`weight_scale_2 = 1 / weight_global_scale`), and the
+  OCP Microscaling Formats spec v1.0 (E8M0). Decoding layer 0 `down_proj` of the same Qwen3-0.6B
+  from the three public checkpoints in `goal/real_models.json` gives RMS 0.02624 (compressed-tensors
+  NVFP4), 0.02624 (ModelOpt NVFP4) and 0.02622 (MXFP8).
 - `GET /api/models/<id>/fingerprint` -> `{"version": int, "vector": [number, ...],
   "tensors": [{"name", "layer", "role", "descriptors", "profile"}, ...]}`, tensors in file order.
   - `layer` is the integer layer index from the name, or `null` (embeddings, output, final norm).
@@ -352,18 +398,21 @@ to `render`, the terrain or the viewer is not done until someone has **opened** 
 next to `goal/reference/terrain.png`, with both in the pull request. Look at a real model too
 (`look.py --models-dir` on a real file, when one is available): synthetic models are tiny and
 always look rough. When a criterion is a matter of taste, such as choosing `E` or the hue,
-label the issue `needs-human` and stop; do not decide it.
+write `NEEDS-HUMAN: <what to judge>` in your report (agents cannot add labels); do not decide it.
 
 ## Not in `goal_check.py` (maintainer-run, still in scope)
 
 The check uses small synthetic files built with the standard library, so some things it cannot
 test. They are still required:
 
-- **K-quants and IQ types** (Q2_K to Q6_K, IQ*), **Q4_1, Q5_0, Q5_1, and NVFP4.** The check
-  covers Q8_0, Q4_0, BF16, F16 and FP8 only. Cross-check the rest against the `gguf` Python
+- **K-quants and IQ types** (Q2_K to Q6_K, IQ*), **Q4_1, Q5_0, Q5_1.** The check covers Q8_0,
+  Q4_0, BF16, F16, FP8, NVFP4 and MXFP8 only. Cross-check the rest against the `gguf` Python
   package (or llama.cpp) on slices of real files before trusting them.
 - **Real files.** The maintainer's Nemotron-3.5-Bolt Q4_K_M GGUF must read completely, with
-  finite statistics for all 720 tensors. `python3 goal/real_check.py --python .venv/bin/python
+  finite statistics for all 720 tensors. So must the three small public NVFP4 and MXFP8
+  checkpoints in `goal/real_models.json`, and the maintainer's local laguna-s-nvfp4 (NVFP4) and
+  GLM-5.3-Flash-FP4-Local (MXFP8 and NVFP4, plus the undocumented `csf32` scales, which may stay
+  errors) must open as one model each. `python3 goal/real_check.py --python .venv/bin/python
   --fetch --dir /tmp/real` downloads the models listed in `goal/real_models.json` and checks
   them (listing, every tensor, shape, fingerprint, terrain, three renders, peak memory). The
   maintainer runs it; a failure there becomes an issue and outranks every other gap.

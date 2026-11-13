@@ -1,12 +1,41 @@
 {
-  "_comment": "Real models for the final check (real_check.py). Public, no token. Keep to ONE small file per entry: the factory sandbox has 20 GiB of disk and the download runs once per goal-attained pass. Add an entry only for a format the synthetic files cannot cover.",
+  "_comment": "Real models for goal/real_check.py. Public, ungated, ONE small file per entry. The maintainer's realcheck CronJob downloads each once into a 20 GiB cache volume and checks main whenever it moves. Add an entry only for a format the synthetic files cannot cover, or to cross-check one they do against a real encoder.",
   "models": [
     {
       "id": "nemotron-q4km",
       "repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
-      "files": ["Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"],
+      "files": [
+        "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"
+      ],
       "format": "gguf",
       "why": "GGUF with Q4_K, Q6_K and BF16 tensors and a hybrid architecture"
+    },
+    {
+      "id": "qwen3-0.6b-nvfp4-ct",
+      "repo": "mgoin/Qwen3-0.6B-NVFP4",
+      "files": [
+        "model.safetensors"
+      ],
+      "format": "safetensors",
+      "why": "NVFP4 in the compressed-tensors layout (weight_packed, weight_scale, weight_global_scale), 0.9 GB"
+    },
+    {
+      "id": "qwen3-0.6b-nvfp4-modelopt",
+      "repo": "NVFP4/Qwen3-0.6B-FP4",
+      "files": [
+        "model.safetensors"
+      ],
+      "format": "safetensors",
+      "why": "NVFP4 in the ModelOpt layout (U8 weight, weight_scale, weight_scale_2), 0.6 GB; the same base model as the entry above"
+    },
+    {
+      "id": "qwen3-0.6b-mxfp8",
+      "repo": "mgoin/Qwen3-0.6B-MXFP8",
+      "files": [
+        "model.safetensors"
+      ],
+      "format": "safetensors",
+      "why": "MXFP8 (F8_E4M3 weight, U8 E8M0 scale per 32), 0.8 GB; the same base model again"
     }
   ]
 }
