@@ -167,8 +167,17 @@ def is_decodable(dtype: str) -> bool:
     return dtype in _DTYPES or dtype == "NVFP4"
 
 
+@dataclass(frozen=True)
+class _Undecodable:
+    """Storage placeholder for an undecodable item; ``msg`` empty = plain unsupported dtype."""
+
+    msg: str = ""
+
+
 def _item_ok(item) -> bool:
     """Decodable as listed: an NVFP4 group, or a plain decodable dtype (bare U8 is not)."""
+    if item.error:
+        return False
     return bool(item.parts) or (item.dtype != "U8" and is_decodable(item.dtype))
 
 
@@ -261,6 +270,7 @@ class _Item:
     shape: tuple[int, ...]
     parts: tuple[str, ...] = ()
     invert: bool = False
+    error: str = ""
 
 
 def _entries(path, allow: frozenset[str] | None = None) -> list[_Ent]:
@@ -333,13 +343,21 @@ def _group(rows: list[tuple[str, str, tuple[int, ...]]]) -> list[_Item]:
         if dtype != "F8_E4M3" or not name.endswith(".weight") or name in grouped:
             continue
         sname = f"{name[: -len('.weight')]}.weight_scale"
-        if (
-            len(shape) == 2
-            and shape[1] % 32 == 0
-            and by.get(sname) == ("U8", (shape[0], shape[1] // 32))
-        ):
+        sc = by.get(sname)
+        if len(shape) != 2 or sc is None or sc[0] != "U8":
+            continue
+        if shape[1] % 32 == 0 and sc[1] == (shape[0], shape[1] // 32):
             grouped[name] = _Item(name, "MXFP8", shape, (name, sname))
-            dropped.add(sname)
+        else:
+            if shape[1] % 32 == 0:
+                exp = f"expected {[shape[0], shape[1] // 32]}"
+            else:
+                exp = f"expected [{shape[0]}, cols/32] with cols % 32 == 0 (weight shape {list(shape)})"
+            grouped[name] = _Item(
+                name, "F8_E4M3", shape, (), False,
+                f"MXFP8 scale shape mismatch: {sname!r} is {list(sc[1])}, {exp}",
+            )
+        dropped.add(sname)
     out: list[_Item] = []
     for name, dtype, shape in rows:
         if name in grouped:
@@ -399,7 +417,7 @@ def _mapped_any(path, only: str | None = None, undecodable: bool = False):
             continue
         if not _item_ok(item):
             if undecodable:
-                yield item.name, item.dtype, item.shape, None
+                yield item.name, item.dtype, item.shape, _Undecodable(item.error)
             continue
         yield item.name, item.dtype, item.shape, _build(item, by)
 
@@ -410,8 +428,9 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
     Raises ValueError for malformed or unsafe files.
     """
     for name, dtype, shape, st in _mapped_any(path, undecodable=True):
-        if st is None:
-            yield {"name": name, "dtype": dtype, "shape": list(shape), "error": f"unsupported dtype {dtype!r}"}
+        if isinstance(st, _Undecodable):
+            yield {"name": name, "dtype": dtype, "shape": list(shape),
+                   "error": st.msg or f"unsupported dtype {dtype!r}"}
         elif isinstance(st, (Nvfp4Values, Mxfp8Values)):
             yield _stats_chunks(name, dtype, shape, st.size, st.iter_chunks)
         else:
@@ -829,18 +848,20 @@ def read_tensor(path: str | os.PathLike[str], name: str) -> tuple[tuple[int, ...
     gen = _mapped_any(path, only=name)
     for _, dtype, shape, st in gen:
         return shape, _lazy_values(dtype, st)
-    bad = _undecodable_dtype(path, name)
+    bad = _undecodable_item(path, name)
     if bad is not None:
-        raise UnsupportedDtype(f"tensor {name!r} has unsupported dtype {bad!r}")
+        if bad.error:
+            raise UnsupportedDtype(f"tensor {name!r}: {bad.error}")
+        raise UnsupportedDtype(f"tensor {name!r} has unsupported dtype {bad.dtype!r}")
     return None
 
 
-def _undecodable_dtype(path, name: str) -> str | None:
+def _undecodable_item(path, name: str):
     if Path(path).suffix == ".gguf":
         return None
     for item in _grouped_headers(path):
         if item.name == name and not _item_ok(item):
-            return item.dtype
+            return item
     return None
 
 
