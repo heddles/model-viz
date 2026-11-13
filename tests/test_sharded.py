@@ -119,13 +119,11 @@ def test_shape_render_view(mk):
 
 BAD_MAPS = {
     "dotdot": lambda d: {"a": "../o.safetensors"},
-    "sub": lambda d: {"a": "sub/s.safetensors"},
     "abs": lambda d: {"a": "/abs/o.safetensors"},
     "backslash": lambda d: {"a": "..\\o.safetensors"},
     "int": lambda d: {"a": 1},
     "null": lambda d: {"a": None},
     "list": lambda d: {"a": ["s1.safetensors"]},
-    "missing": lambda d: {"a": "nothere.safetensors"},
     "empty": lambda d: {},
 }
 
@@ -240,7 +238,7 @@ def test_missing_shard_hides_survivor(mk):
     write_index(d, {"q": "a.safetensors", "r": "b.safetensors"})
     _, ents = mk().js("/api/models")
     assert [e["id"] for e in ents] == ["m"]
-    assert "error" in ents[0]
+    assert "error" not in ents[0] and ents[0]["tensor_count"] == 2
 
 
 def test_mixed_index_hides_valid_shard(mk):
@@ -268,3 +266,134 @@ def test_render_missing_shard_422(mk):
     ids = [e["id"] for e in s.js("/api/models")[1]]
     assert "m" in ids
     assert s.js("/api/models/m/render.png?tensor=b")[0] == 422
+
+
+@pytest.mark.parametrize("v,ok", [
+    ("a.safetensors", True), ("sub/a.safetensors", True), ("a/b/c.safetensors", True),
+    ("/abs/a.safetensors", False), ("../a.safetensors", False), ("sub/../a.safetensors", False),
+    ("./a.safetensors", False), ("sub//a.safetensors", False), ("sub\\a.safetensors", False),
+    ("a\0.safetensors", False), ("C:/a.safetensors", False), ("C:a.safetensors", False),
+    ("sub/", False), ("a.bin", False), (3, False),
+])
+def test_valid_shard_path(v, ok):
+    assert sharded._valid_shard_path(v) is ok
+
+
+def test_subdir_shard_works(mk):
+    d = mk.dir
+    (d / "sub").mkdir()
+    write_st(d / "sub" / "x.safetensors", [("q", [1.0, 2.0])])
+    write_index(d, {"q": "sub/x.safetensors"})
+    idx = d / "m.safetensors.index.json"
+    assert sharded.read_weight_map(idx) == {"q": "sub/x.safetensors"}
+    assert sharded.shard_plan(idx) == [(d / "sub" / "x.safetensors", frozenset({"q"}))]
+    assert read_tensor(idx, "q")[0] == (2,)
+    assert len(sharded.path_signature(idx)) == 2
+    s = mk()
+    _, ents = s.js("/api/models")
+    assert [e["id"] for e in ents] == ["m"] and ents[0]["tensor_count"] == 1
+    st, rows = s.js("/api/models/m/tensors")
+    assert st == 200 and rows[0]["name"] == "q" and "error" not in rows[0]
+
+
+def _rejected(mk, setup):
+    d = mk.dir
+    setup(d)
+    _, ents = mk().js("/api/models")
+    m = [e for e in ents if e["id"] == "m"][0]
+    assert "error" in m
+    assert mk().js("/api/models/m/tensors")[0] == 422
+
+
+def test_symlinked_subdir_inside(mk):
+    def setup(d):
+        (d / "real").mkdir()
+        write_st(d / "real" / "x.safetensors", [("q", [1.0])])
+        os.symlink(d / "real", d / "sub")
+        write_index(d, {"q": "sub/x.safetensors"})
+    _rejected(mk, setup)
+
+
+def test_symlinked_subdir_outside(mk, tmp_path_factory):
+    out = tmp_path_factory.mktemp("out")
+    write_st(out / "x.safetensors", [("q", [1.0])])
+
+    def setup(d):
+        os.symlink(out, d / "sub")
+        write_index(d, {"q": "sub/x.safetensors"})
+    _rejected(mk, setup)
+
+
+def test_symlinked_shard_in_subdir_outside(mk, tmp_path_factory):
+    out = tmp_path_factory.mktemp("out")
+    write_st(out / "x.safetensors", [("q", [1.0])])
+
+    def setup(d):
+        (d / "sub").mkdir()
+        os.symlink(out / "x.safetensors", d / "sub" / "x.safetensors")
+        write_index(d, {"q": "sub/x.safetensors"})
+    _rejected(mk, setup)
+
+
+def test_symlink_to_prefix_sibling(mk):
+    def setup(d):
+        sib = Path(str(d) + "2")
+        sib.mkdir()
+        write_st(sib / "x.safetensors", [("q", [1.0])])
+        os.symlink(sib, d / "sub")
+        write_index(d, {"q": "sub/x.safetensors"})
+    _rejected(mk, setup)
+
+
+@pytest.mark.parametrize("bad", ["../evil.safetensors", "/etc/x.safetensors", "sub/../x.safetensors", "s\\x.safetensors"])
+def test_hostile_value_alongside_valid(mk, bad):
+    d = mk.dir
+    write_st(d / "a.safetensors", [("q", [1.0])])
+    write_st(d / "o.safetensors", [("z", [1.0])])
+    write_index(d, {"q": "a.safetensors", "r": bad})
+    write_st(d / "other.safetensors", [("w", [1.0])])
+    _, ents = mk().js("/api/models")
+    by = {e["id"]: e for e in ents}
+    assert "error" in by["m"] and "other" in by and "error" not in by["other"] and "a" not in by
+
+
+def test_missing_shard_rows(mk):
+    d = mk.dir
+    (d / "sub").mkdir()
+    write_st(d / "a.safetensors", [("q", [1.0, 2.0])])
+    write_index(d, {"q": "a.safetensors", "r": "sub/gone.safetensors", "t": "gone2.safetensors"})
+    idx = d / "m.safetensors.index.json"
+    assert len(sharded.read_weight_map(idx)) == 3
+    assert [p.name for p, _ in sharded.shard_plan(idx)] == ["a.safetensors"]
+    assert [r for r, _ in sharded.missing_plan(idx)] == ["gone2.safetensors", "sub/gone.safetensors"]
+    s = mk()
+    _, ents = s.js("/api/models")
+    assert [e["id"] for e in ents] == ["m"] and ents[0]["tensor_count"] == 3
+    st, rows = s.js("/api/models/m/tensors")
+    by = {r["name"]: r for r in rows}
+    assert st == 200 and "error" not in by["q"]
+    assert "missing" in by["r"]["error"] and "sub/gone.safetensors" in by["r"]["error"]
+    assert "missing" in by["t"]["error"]
+    assert s.js("/api/models/m/render.png?tensor=r")[0] == 422
+
+
+def test_listing_hides_named_shards_and_skips_subdirs(mk):
+    d = mk.dir
+    (d / "sub").mkdir()
+    write_st(d / "sub" / "deep.safetensors", [("q", [1.0])])
+    write_st(d / "a.safetensors", [("w", [1.0])])
+    write_index(d, {"q": "sub/deep.safetensors", "w": "a.safetensors", "e": "b.safetensors"})
+    assert sharded.referenced_names(d / "m.safetensors.index.json") == {"a.safetensors", "b.safetensors"}
+    _, ents = mk().js("/api/models")
+    assert [e["id"] for e in ents] == ["m"]
+
+
+def test_signature_tracks_missing_shard(mk):
+    d = mk.dir
+    write_st(d / "a.safetensors", [("q", [1.0])])
+    write_index(d, {"q": "a.safetensors", "r": "sub/b.safetensors"})
+    idx = d / "m.safetensors.index.json"
+    before = sharded.path_signature(idx)
+    (d / "sub").mkdir()
+    write_st(d / "sub" / "b.safetensors", [("r", [1.0])])
+    assert sharded.path_signature(idx) != before

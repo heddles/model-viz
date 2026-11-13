@@ -89,6 +89,8 @@ def _model_summary(path: Path) -> tuple[dict[str, float], int]:
     kcount = 0
     try:
         for row in (read_gguf if path.suffix == ".gguf" else read_safetensors)(path):
+            if row.get("error"):
+                continue
             vals = [float(row[k]) for k in stat_keys]
             for k, v in zip(stat_keys, vals):
                 totals[k] += v

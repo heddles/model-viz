@@ -15,7 +15,7 @@ import numpy as np
 
 from model_viz import gguf_quant
 from model_viz.gguf_quant import STATS_CHUNK, GgufValues
-from model_viz.sharded import is_index, read_weight_map, shard_plan
+from model_viz.sharded import is_index, missing_plan, missing_shards, read_weight_map, shard_plan
 
 MAX_HEADER_BYTES = 100 * 1024 * 1024
 
@@ -269,6 +269,10 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
     """
     for name, dtype, shape, st in _mapped_any(path):
         yield _stats_array(name, dtype, shape, st)
+    if is_index(path):
+        for rel, names in missing_plan(Path(path)):
+            for name in sorted(names):
+                yield {"name": name, "dtype": None, "shape": None, "error": f"shard {rel!r} missing"}
 
 
 def safetensors_tensor_count(path: str | os.PathLike[str]) -> int:
@@ -574,6 +578,8 @@ def read_tensor(path: str | os.PathLike[str], name: str) -> tuple[tuple[int, ...
         shard = read_weight_map(Path(path)).get(name)
         if shard is None:
             return None
+        if shard in missing_shards(Path(path)):
+            raise ValueError(f"shard {shard!r} missing")
         gen = _mapped_safetensors(Path(path).parent / shard, only=name, allow=frozenset([name]))
     else:
         gen = _mapped_safetensors(path, only=name)
@@ -597,6 +603,8 @@ def tensor_names(path: str | os.PathLike[str]) -> list[str]:
                 entries = _parse_header(f, os.fstat(f.fileno()).st_size)
             _check_allow(entries, names)
             out.extend(e[0] for e in entries if e[0] in names)
+        for _rel, names in missing_plan(Path(path)):
+            out.extend(sorted(names))
         return out
     with Path(path).open("rb") as f:
         size = os.fstat(f.fileno()).st_size
