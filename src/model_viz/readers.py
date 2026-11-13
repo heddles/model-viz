@@ -15,7 +15,7 @@ import numpy as np
 
 from model_viz import gguf_quant
 from model_viz.gguf_quant import STATS_CHUNK, GgufValues
-from model_viz.sharded import is_index, shard_plan
+from model_viz.sharded import is_index, missing_plan, missing_shards, read_weight_map, shard_plan
 
 MAX_HEADER_BYTES = 100 * 1024 * 1024
 
@@ -416,11 +416,18 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
             yield _stats_chunks(name, dtype, shape, st.size, st.iter_chunks)
         else:
             yield _stats_array(name, dtype, shape, st)
+    if is_index(path):
+        for rel, names in missing_plan(Path(path)):
+            for name in sorted(names):
+                yield {"name": name, "dtype": None, "shape": None, "error": f"shard {rel!r} missing"}
 
 
 def safetensors_tensor_count(path: str | os.PathLike[str]) -> int:
     """Count tensors from the header only; reads no tensor data. Raises ValueError/OSError."""
-    return len(_grouped_headers(path))
+    n = len(_grouped_headers(path))
+    if is_index(path):
+        n += sum(len(names) for _r, names in missing_plan(Path(path)))
+    return n
 
 
 GGUF_MAX_COUNT = 1 << 20  # tensors / metadata KVs / array items
@@ -815,6 +822,10 @@ def read_tensor(path: str | os.PathLike[str], name: str) -> tuple[tuple[int, ...
         for _, _, shape, values in _mapped_gguf(path, only=name):
             return shape, values
         return None
+    if is_index(path):
+        shard = read_weight_map(Path(path)).get(name)
+        if shard is not None and shard in missing_shards(Path(path)):
+            raise ValueError(f"shard {shard!r} missing")
     gen = _mapped_any(path, only=name)
     for _, dtype, shape, st in gen:
         return shape, _lazy_values(dtype, st)
@@ -841,7 +852,11 @@ def gguf_tensor_count(path: str | os.PathLike[str]) -> int:
 
 def tensor_names(path: str | os.PathLike[str]) -> list[str]:
     """Tensor names in file order, from the header only. Raises ValueError/OSError."""
-    return [h[0] for h in tensor_headers(path)]
+    names = [h[0] for h in tensor_headers(path)]
+    if is_index(path):
+        for _rel, miss in missing_plan(Path(path)):
+            names.extend(sorted(miss))
+    return names
 
 
 def tensor_headers(
