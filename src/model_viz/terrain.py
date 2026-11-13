@@ -26,6 +26,8 @@ FLOOR = 1e-12
 NOTE_NO_HIDDEN = "No terrain: could not determine the hidden size from tensor shapes."
 NOTE_FLAT = "Flat terrain: all weights are constant (zero or identical) or non-finite, so there is no variation to show."
 NOTE_NO_LAYERS = "No terrain: no layers could be derived from tensor names."
+NOTE_NO_CELLS = ("No terrain: layer-named tensors were found, but none had a shape matching "
+                 "the hidden size ({hidden}), so no cells could be built.")
 
 
 def terrain_hidden(shapes: list[tuple[str, tuple[int, ...]]]) -> int:
@@ -40,7 +42,13 @@ def terrain_hidden(shapes: list[tuple[str, tuple[int, ...]]]) -> int:
     c = Counter(int(d) for _, s in shapes if len(s) >= 2 for d in s)
     if not c:
         return 0
-    return max(c, key=lambda d: (c[d], d))
+    top = max(c.values())
+    cands = [d for d in c if c[d] == top]
+    if len(cands) > 1:
+        # Tied dims (e.g. a lone [hidden, inter] down_proj): prefer the one that
+        # lets the most layer tensors count, then the larger dim.
+        return max(cands, key=lambda d: (sum(_counted(n, tuple(s), d) for n, s in shapes), d))
+    return cands[0]
 
 
 def hidden_axis(role: str, shape: tuple[int, ...], hidden: int) -> int:
@@ -215,8 +223,10 @@ def model_terrain(path, chunk: int | None = None, progress: Callable[[int, int],
         progress(total, total)
     layers = sorted(sums)
     if not layers:
+        named = any(classify(n)[0] is not None for n, _ in shapes)
         return {"version": TERRAIN_VERSION, "hidden": hidden, "bins": bins, "layers": [],
-                "heights": [], "norms": [], "note": NOTE_NO_LAYERS}
+                "heights": [], "norms": [],
+                "note": NOTE_NO_CELLS.format(hidden=hidden) if named else NOTE_NO_LAYERS}
     heights = []
     for L in layers:
         s = np.add.reduceat(sums[L], edges[:-1])
