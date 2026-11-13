@@ -167,6 +167,11 @@ def is_decodable(dtype: str) -> bool:
     return dtype in _DTYPES or dtype == "NVFP4"
 
 
+def _item_ok(item) -> bool:
+    """Decodable as listed: an NVFP4 group, or a plain decodable dtype (bare U8 is not)."""
+    return bool(item.parts) or (item.dtype != "U8" and is_decodable(item.dtype))
+
+
 def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], int, int]]:
     prefix = f.read(8)
     if len(prefix) != 8:
@@ -376,7 +381,7 @@ def _mapped_any(path, only: str | None = None, undecodable: bool = False):
     for item in _group([(e.name, e.dtype, e.shape) for e in ents]):
         if only is not None and item.name != only:
             continue
-        if not is_decodable(item.dtype):
+        if not _item_ok(item):
             if undecodable:
                 yield item.name, item.dtype, item.shape, None
             continue
@@ -777,7 +782,7 @@ def _undecodable_dtype(path, name: str) -> str | None:
     if Path(path).suffix == ".gguf":
         return None
     for item in _grouped_headers(path):
-        if item.name == name and not is_decodable(item.dtype):
+        if item.name == name and not _item_ok(item):
             return item.dtype
     return None
 
@@ -803,5 +808,5 @@ def tensor_headers(
     return [
         (i.name, i.dtype, i.shape)
         for i in _grouped_headers(path)
-        if not decodable_only or is_decodable(i.dtype)
+        if not decodable_only or _item_ok(i)
     ]

@@ -443,3 +443,18 @@ def test_undecodable_corrupt_still_rejected(tmp_path):
     p = write_st(tmp_path / "c.safetensors", [("t", "F32", [8], two)])
     with pytest.raises(ValueError):
         list(read_safetensors(p))
+
+
+def test_ungrouped_u8_is_undecodable_row(tmp_path):
+    from goal.synth import write_safetensors_raw
+    from model_viz.readers import UnsupportedDtype, tensor_headers
+    p = tmp_path / "u8.safetensors"
+    write_safetensors_raw(p, [("ok", "F32", (4, 4), np.arange(16, dtype="<f4").tobytes()),
+                              ("m.csf32_a", "U8", (4, 4), bytes(16))])
+    rows = list(read_safetensors(p))
+    assert "mean" in rows[0]
+    assert rows[1]["dtype"] == "U8" and "error" in rows[1]
+    assert [h[0] for h in tensor_headers(p, decodable_only=True)] == ["ok"]
+    assert [n for n, _, _ in read_values(p)] == ["ok"]
+    with pytest.raises(UnsupportedDtype):
+        read_tensor(p, "m.csf32_a")
