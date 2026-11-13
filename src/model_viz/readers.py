@@ -25,6 +25,7 @@ _DTYPES: dict[str, tuple[int, str | None]] = {
     "F16": (2, "<f2"),
     "BF16": (2, None),
     "I8": (1, "i1"),
+    "U8": (1, "u1"),
     "F8_E4M3": (1, "u1"),
     "F8_E5M2": (1, "u1"),
 }
@@ -158,6 +159,19 @@ def _stats_chunks(
     return TensorStats(name, dtype, shape, mean, std, norm, zero, bad).to_dict()
 
 
+class UnsupportedDtype(ValueError):
+    """A valid tensor whose dtype this viewer cannot decode."""
+
+
+def is_decodable(dtype: str) -> bool:
+    return dtype in _DTYPES or dtype == "NVFP4"
+
+
+def _item_ok(item) -> bool:
+    """Decodable as listed: an NVFP4 group, or a plain decodable dtype (bare U8 is not)."""
+    return bool(item.parts) or (item.dtype != "U8" and is_decodable(item.dtype))
+
+
 def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], int, int]]:
     prefix = f.read(8)
     if len(prefix) != 8:
@@ -184,7 +198,7 @@ def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], in
         dtype = info.get("dtype")
         shape = info.get("shape")
         offsets = info.get("data_offsets")
-        if not isinstance(dtype, str) or dtype not in _DTYPES:
+        if not isinstance(dtype, str):
             raise ValueError(f"tensor {name!r}: unsupported dtype {dtype!r}")
         if (
             not isinstance(shape, list)
@@ -200,8 +214,8 @@ def _parse_header(f, file_size: int) -> list[tuple[str, str, tuple[int, ...], in
         start, end = offsets
         if start < 0 or end < start or end > data_size:
             raise ValueError(f"tensor {name!r}: data_offsets {offsets} outside file data")
-        expected = math.prod(shape) * _DTYPES[dtype][0]
-        if end - start != expected:
+        expected = math.prod(shape) * _DTYPES[dtype][0] if dtype in _DTYPES else None
+        if expected is not None and end - start != expected:
             raise ValueError(
                 f"tensor {name!r}: data size {end - start} does not match shape/dtype ({expected})"
             )
@@ -224,42 +238,154 @@ def _check_allow(entries, allow: frozenset[str] | None) -> None:
         raise ValueError(f"tensor {sorted(missing)[0]!r} listed in index is missing from shard")
 
 
-def _mapped_any(path, only: str | None = None):
-    if is_index(path):
-        for shard, names in shard_plan(Path(path)):
-            if only is not None and only not in names:
-                continue
-            yield from _mapped_safetensors(shard, only=only, allow=names)
-    else:
-        yield from _mapped_safetensors(path, only=only)
+@dataclass(frozen=True, slots=True)
+class _Ent:
+    """One tensor of one safetensors file, header only."""
+
+    name: str
+    dtype: str
+    shape: tuple[int, ...]
+    start: int
+    end: int
+    shard: Path
+    base: int
 
 
-def _mapped_safetensors(
-    path: str | os.PathLike[str], only: str | None = None, allow: frozenset[str] | None = None
-) -> Iterator[tuple[str, str, tuple[int, ...], np.ndarray]]:
-    """Yield (name, dtype, shape, storage) in file order; storage is a read-only
-    1-D memmap (uint16 for BF16). With ``only``, other tensors are never mapped."""
-    with Path(path).open("rb") as f:
-        file_size = os.fstat(f.fileno()).st_size
-        entries = _parse_header(f, file_size)
+@dataclass(frozen=True, slots=True)
+class _Item:
+    """One listed tensor; ``parts`` is (packed, scale, global) names for NVFP4."""
+
+    name: str
+    dtype: str
+    shape: tuple[int, ...]
+    parts: tuple[str, ...] = ()
+    invert: bool = False
+
+
+def _entries(path, allow: frozenset[str] | None = None) -> list[_Ent]:
+    path = Path(path)
+    with path.open("rb") as f:
+        entries = _parse_header(f, os.fstat(f.fileno()).st_size)
         base = f.tell()
     _check_allow(entries, allow)
-    for name, dtype, shape, start, end in entries:
-        if only is not None and name != only:
+    return [
+        _Ent(n, d, tuple(sh), s, e, path, base)
+        for n, d, sh, s, e in entries
+        if allow is None or n in allow
+    ]
+
+
+def _all_entries(path, wanted: frozenset[str] | None = None) -> list[_Ent]:
+    """Entries of the file, or of every shard of an index (in shard_plan order).
+    With ``wanted``, only shards holding such a name are read, and only those names kept."""
+    if not is_index(path):
+        return [e for e in _entries(path) if wanted is None or e.name in wanted]
+    out: list[_Ent] = []
+    for shard, names in shard_plan(Path(path)):
+        if wanted is not None and not (names & wanted):
             continue
-        if allow is not None and name not in allow:
+        ents = _entries(shard, names)
+        out.extend(e for e in ents if wanted is None or e.name in wanted)
+    return out
+
+
+def _is_scalar(shape: tuple[int, ...]) -> bool:
+    return math.prod(shape) == 1 and len(shape) <= 1
+
+
+def _group(rows: list[tuple[str, str, tuple[int, ...]]]) -> list[_Item]:
+    """Fold NVFP4 weights and their scale tensors into one ``<m>.weight`` item."""
+    by = {n: (d, sh) for n, d, sh in rows}
+    grouped: dict[str, _Item] = {}
+    dropped: set[str] = set()
+
+    def fits(w: tuple[int, ...], scale_name: str, glob_name: str) -> bool:
+        sc, gl = by.get(scale_name), by.get(glob_name)
+        if len(w) != 2 or sc is None or gl is None:
+            return False
+        cols = w[1] * 2
+        return (
+            cols % 16 == 0
+            and sc[0] == "F8_E4M3"
+            and sc[1] == (w[0], cols // 16)
+            and gl[0] == "F32"
+            and _is_scalar(gl[1])
+        )
+
+    for name, dtype, shape in rows:
+        if dtype != "U8":
             continue
-        itemsize, np_dtype = _DTYPES[dtype]
-        np_dtype = np_dtype or "<u2"
-        n = (end - start) // itemsize
-        if n == 0:
-            yield name, dtype, shape, np.empty(0, dtype=np_dtype)
+        if name.endswith(".weight_packed"):
+            m, invert, gname = name[: -len(".weight_packed")], True, "weight_global_scale"
+        elif name.endswith(".weight"):
+            m, invert, gname = name[: -len(".weight")], False, "weight_scale_2"
+        else:
             continue
-        try:
-            mm = np.memmap(path, dtype=np_dtype, mode="r", offset=base + start, shape=(n,))
-        except (ValueError, OSError) as exc:
-            raise ValueError(f"tensor {name!r}: truncated data") from exc
-        yield name, dtype, shape, mm
+        if not fits(shape, f"{m}.weight_scale", f"{m}.{gname}"):
+            continue
+        grouped[name] = _Item(
+            f"{m}.weight", "NVFP4", (shape[0], shape[1] * 2),
+            (name, f"{m}.weight_scale", f"{m}.{gname}"), invert,
+        )
+        dropped.update(grouped[name].parts[1:])
+    out: list[_Item] = []
+    for name, dtype, shape in rows:
+        if name in grouped:
+            out.append(grouped[name])
+        elif name not in dropped:
+            out.append(_Item(name, dtype, shape))
+    return out
+
+
+def _grouped_headers(path) -> list[_Item]:
+    return _group([(e.name, e.dtype, e.shape) for e in _all_entries(path)])
+
+
+def _map_ent(e: _Ent) -> np.ndarray:
+    itemsize, np_dtype = _DTYPES[e.dtype]
+    np_dtype = np_dtype or "<u2"
+    n = (e.end - e.start) // itemsize
+    if n == 0:
+        return np.empty(0, dtype=np_dtype)
+    try:
+        return np.memmap(e.shard, dtype=np_dtype, mode="r", offset=e.base + e.start, shape=(n,))
+    except (ValueError, OSError) as exc:
+        raise ValueError(f"tensor {e.name!r}: truncated data") from exc
+
+
+def _build(item: _Item, ents: dict[str, _Ent]):
+    if item.dtype == "U8":
+        raise ValueError(f"tensor {item.name!r}: unsupported dtype 'U8'")
+    if not item.parts:
+        return _map_ent(ents[item.name])
+    packed, scale, glob = (ents[p] for p in item.parts)
+    g = float(np.asarray(_map_ent(glob), dtype="<f4").reshape(-1)[0])
+    with np.errstate(all="ignore"):
+        factor = float(np.float64(1.0) / np.float64(g)) if item.invert else g
+    return Nvfp4Values(_map_ent(packed), _map_ent(scale), factor, item.shape[0], item.shape[1])
+
+
+def _mapped_any(path, only: str | None = None, undecodable: bool = False):
+    """Yield (name, dtype, shape, storage) in file order; storage is a read-only memmap
+    (uint16 for BF16) or Nvfp4Values. With ``only``, other tensors are never mapped."""
+    wanted = None
+    if only is not None:
+        names = {only}
+        if only.endswith(".weight"):
+            m = only[: -len(".weight")]
+            names |= {f"{m}.weight_packed", f"{m}.weight_scale", f"{m}.weight_global_scale",
+                      f"{m}.weight_scale_2"}
+        wanted = frozenset(names)
+    ents = _all_entries(path, wanted)
+    by = {e.name: e for e in ents}
+    for item in _group([(e.name, e.dtype, e.shape) for e in ents]):
+        if only is not None and item.name != only:
+            continue
+        if not _item_ok(item):
+            if undecodable:
+                yield item.name, item.dtype, item.shape, None
+            continue
+        yield item.name, item.dtype, item.shape, _build(item, by)
 
 
 def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
@@ -267,8 +393,13 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
 
     Raises ValueError for malformed or unsafe files.
     """
-    for name, dtype, shape, st in _mapped_any(path):
-        yield _stats_array(name, dtype, shape, st)
+    for name, dtype, shape, st in _mapped_any(path, undecodable=True):
+        if st is None:
+            yield {"name": name, "dtype": dtype, "shape": list(shape), "error": f"unsupported dtype {dtype!r}"}
+        elif isinstance(st, Nvfp4Values):
+            yield _stats_chunks(name, dtype, shape, st.size, st.iter_chunks)
+        else:
+            yield _stats_array(name, dtype, shape, st)
     if is_index(path):
         for rel, names in missing_plan(Path(path)):
             for name in sorted(names):
@@ -277,10 +408,10 @@ def read_safetensors(path: str | os.PathLike[str]) -> Iterator[dict[str, Any]]:
 
 def safetensors_tensor_count(path: str | os.PathLike[str]) -> int:
     """Count tensors from the header only; reads no tensor data. Raises ValueError/OSError."""
+    n = len(_grouped_headers(path))
     if is_index(path):
-        return len(tensor_names(path))
-    with Path(path).open("rb") as f:
-        return len(_parse_header(f, os.fstat(f.fileno()).st_size))
+        n += sum(len(names) for _r, names in missing_plan(Path(path)))
+    return n
 
 
 GGUF_MAX_COUNT = 1 << 20  # tensors / metadata KVs / array items
@@ -486,6 +617,9 @@ def read_kurtosis(path: str | os.PathLike[str]) -> Iterator[tuple[tuple[int, ...
             yield shape, _kurtosis_chunks(lambda v=values: (c.astype(np.float64) for c in v.iter_chunks()))
         return
     for _name, dtype, shape, st in _mapped_any(path):
+        if isinstance(st, Nvfp4Values):
+            yield shape, _kurtosis_chunks(st.iter_chunks)
+            continue
         n = int(st.size)
 
         def chunks(st=st, n=n, dtype=dtype) -> Iterator[np.ndarray]:
@@ -536,11 +670,77 @@ class Bf16Values:
         return out if dtype is None else out.astype(dtype)
 
 
+_FP4 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0.0, -.5, -1, -1.5, -2, -3, -4, -6], dtype=np.float64)
+
+
+class Nvfp4Values:
+    """Lazily dequantized NVFP4 weight: FP4 * E4M3 group scale * factor, decoded by row groups."""
+
+    dtype = np.dtype(np.float32)
+
+    def __init__(self, packed: np.ndarray, scale: np.ndarray, factor: float, rows: int, cols: int):
+        self._p = packed.reshape(rows, cols // 2)
+        self._s = scale.reshape(rows, cols // 16)
+        self._f = factor
+        self.rows, self.cols = rows, cols
+        self.size = rows * cols
+        self.shape = (self.size,)
+
+    def __len__(self) -> int:
+        return self.size
+
+    def _rows(self, r0: int, r1: int) -> np.ndarray:
+        b = np.asarray(self._p[r0:r1])
+        out = np.empty((r1 - r0, self.cols), dtype=np.float64)
+        out[:, 0::2] = _FP4[b & 15]
+        out[:, 1::2] = _FP4[b >> 4]
+        with np.errstate(all="ignore"):
+            out *= np.repeat(_FP8_TABLES["F8_E4M3"][np.asarray(self._s[r0:r1])], 16, axis=1)
+            out *= self._f
+        return out
+
+    def iter_chunks(self) -> Iterator[np.ndarray]:
+        """float64 chunks, whole rows at a time (one chunk when size <= STATS_CHUNK)."""
+        if self.size == 0:
+            return
+        step = max(1, STATS_CHUNK // self.cols)
+        for r in range(0, self.rows, step):
+            yield self._rows(r, min(r + step, self.rows)).reshape(-1)
+
+    def take(self, idx) -> np.ndarray:
+        idx = np.asarray(idx, dtype=np.int64)
+        r, c = np.divmod(idx, self.cols)
+        byte = np.asarray(self._p[r, c >> 1])
+        nib = np.where(c & 1, byte >> 4, byte & 15)
+        with np.errstate(all="ignore"):
+            v = _FP4[nib] * _FP8_TABLES["F8_E4M3"][np.asarray(self._s[r, c >> 4])] * self._f
+        return v.astype(np.float32)
+
+    def read_span(self, lo: int, hi: int) -> np.ndarray:
+        lo, hi = max(0, lo), min(self.size, hi)
+        if hi <= lo:
+            return np.empty(0, dtype=np.float32)
+        r0, r1 = lo // self.cols, (hi - 1) // self.cols + 1
+        flat = self._rows(r0, r1).reshape(-1)
+        return flat[lo - r0 * self.cols : hi - r0 * self.cols].astype(np.float32)
+
+    def count_nonfinite(self) -> int:
+        return sum(int((~np.isfinite(c)).sum()) for c in self.iter_chunks())
+
+    def __array__(self, dtype=None, copy=None):
+        out = np.empty(self.size, dtype=np.float32)
+        step = max(1, STATS_CHUNK // max(self.cols, 1))
+        for r in range(0, self.rows, step):
+            r1 = min(r + step, self.rows)
+            out[r * self.cols : r1 * self.cols] = self._rows(r, r1).reshape(-1)
+        return out if dtype is None else out.astype(dtype)
+
+
 def count_nonfinite(values: Any) -> int:
     """NaN + ±inf count over the whole tensor, scanned in STATS_CHUNK chunks."""
     if isinstance(values, Bf16Values):
         return values.count_nonfinite()
-    if isinstance(values, GgufValues):
+    if isinstance(values, (GgufValues, Nvfp4Values)):
         return values.count_nonfinite()
     bad = 0
     if not isinstance(values, np.ndarray) and not hasattr(values, "__array__"):
@@ -552,6 +752,8 @@ def count_nonfinite(values: Any) -> int:
 
 
 def _lazy_values(dtype: str, storage: np.ndarray):
+    if isinstance(storage, Nvfp4Values):
+        return storage
     return Bf16Values(storage, dtype) if dtype == "BF16" or dtype in _FP8_TABLES else storage
 
 
@@ -576,15 +778,23 @@ def read_tensor(path: str | os.PathLike[str], name: str) -> tuple[tuple[int, ...
         return None
     if is_index(path):
         shard = read_weight_map(Path(path)).get(name)
-        if shard is None:
-            return None
-        if shard in missing_shards(Path(path)):
+        if shard is not None and shard in missing_shards(Path(path)):
             raise ValueError(f"shard {shard!r} missing")
-        gen = _mapped_safetensors(Path(path).parent / shard, only=name, allow=frozenset([name]))
-    else:
-        gen = _mapped_safetensors(path, only=name)
+    gen = _mapped_any(path, only=name)
     for _, dtype, shape, st in gen:
         return shape, _lazy_values(dtype, st)
+    bad = _undecodable_dtype(path, name)
+    if bad is not None:
+        raise UnsupportedDtype(f"tensor {name!r} has unsupported dtype {bad!r}")
+    return None
+
+
+def _undecodable_dtype(path, name: str) -> str | None:
+    if Path(path).suffix == ".gguf":
+        return None
+    for item in _grouped_headers(path):
+        if item.name == name and not _item_ok(item):
+            return item.dtype
     return None
 
 
@@ -596,35 +806,22 @@ def gguf_tensor_count(path: str | os.PathLike[str]) -> int:
 
 def tensor_names(path: str | os.PathLike[str]) -> list[str]:
     """Tensor names in file order, from the header only. Raises ValueError/OSError."""
+    names = [h[0] for h in tensor_headers(path)]
     if is_index(path):
-        out: list[str] = []
-        for shard, names in shard_plan(Path(path)):
-            with shard.open("rb") as f:
-                entries = _parse_header(f, os.fstat(f.fileno()).st_size)
-            _check_allow(entries, names)
-            out.extend(e[0] for e in entries if e[0] in names)
-        for _rel, names in missing_plan(Path(path)):
-            out.extend(sorted(names))
-        return out
-    with Path(path).open("rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        if Path(path).suffix == ".gguf":
-            return [e[0] for e in _parse_gguf(f, size)[0]]
-        return [e[0] for e in _parse_header(f, size)]
+        for _rel, miss in missing_plan(Path(path)):
+            names.extend(sorted(miss))
+    return names
 
 
-def tensor_headers(path: str | os.PathLike[str]) -> list[tuple[str, str, tuple[int, ...]]]:
+def tensor_headers(
+    path: str | os.PathLike[str], decodable_only: bool = False
+) -> list[tuple[str, str, tuple[int, ...]]]:
     """(name, dtype, shape) in file order, from the header only. Raises ValueError/OSError."""
-    if is_index(path):
-        out: list[tuple[str, str, tuple[int, ...]]] = []
-        for shard, names in shard_plan(Path(path)):
-            with shard.open("rb") as f:
-                entries = _parse_header(f, os.fstat(f.fileno()).st_size)
-            _check_allow(entries, names)
-            out.extend((e[0], e[1], tuple(e[2])) for e in entries if e[0] in names)
-        return out
-    with Path(path).open("rb") as f:
-        size = os.fstat(f.fileno()).st_size
-        if Path(path).suffix == ".gguf":
-            return [(e[0], e[1], tuple(e[2])) for e in _parse_gguf(f, size)[0]]
-        return [(e[0], e[1], tuple(e[2])) for e in _parse_header(f, size)]
+    if Path(path).suffix == ".gguf":
+        with Path(path).open("rb") as f:
+            return [(e[0], e[1], tuple(e[2])) for e in _parse_gguf(f, os.fstat(f.fileno()).st_size)[0]]
+    return [
+        (i.name, i.dtype, i.shape)
+        for i in _grouped_headers(path)
+        if not decodable_only or _item_ok(i)
+    ]
