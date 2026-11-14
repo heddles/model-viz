@@ -36,7 +36,7 @@ from model_viz.readers import (
 )
 from model_viz.guide import guide_example
 from model_viz.catalog import build_catalog, model_config
-from model_viz.inspect import inspect_tensor
+from model_viz.tensor_inspect import inspect_tensor
 from model_viz.viewer import render_guide, render_compare, render_error_page, render_index, render_model
 
 

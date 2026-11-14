@@ -8,7 +8,7 @@ import urllib.request
 import numpy as np
 import pytest
 
-from model_viz.inspect import inspect_tensor
+from model_viz.tensor_inspect import inspect_tensor
 from model_viz.server import make_server
 
 
@@ -91,7 +91,7 @@ def test_group_structure_and_heavy_tail():
 
 
 def test_chunked_matches_single(monkeypatch):
-    import model_viz.inspect as mod
+    import model_viz.tensor_inspect as mod
     x = np.random.default_rng(3).normal(0, 1, (700, 90)).astype(np.float32)
     a = inspect_tensor(x.shape, x, max_grid=64)
     monkeypatch.setattr(mod, "CHUNK_ELEMS", 5000)

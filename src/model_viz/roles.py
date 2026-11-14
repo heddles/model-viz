@@ -637,7 +637,7 @@ def _meaning(kind: str, axis: str, part: str, role: dict, config: dict | None, h
 
 
 def explain_pattern(pattern: dict, role: dict, config: dict | None) -> dict:
-    """Explain one detected pattern (see model_viz.inspect for the pattern schema).
+    """Explain one detected pattern (see model_viz.tensor_inspect for the pattern schema).
 
     Returns {"headline": str, "meaning": str, "confidence": str (a LABELS value),
              "guide": str | None (an /guide#... anchor or None)}
