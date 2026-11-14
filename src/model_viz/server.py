@@ -35,6 +35,8 @@ from model_viz.readers import (
     tensor_names,
 )
 from model_viz.guide import guide_example
+from model_viz.catalog import build_catalog, model_config
+from model_viz.inspect import inspect_tensor
 from model_viz.viewer import render_guide, render_compare, render_error_page, render_index, render_model
 
 
@@ -616,6 +618,96 @@ def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, (b"image/png", png)
 
 
+def _header_data(server, mid: str, path: Path) -> dict:
+    """{"rows", "config", "catalog" (built lazily)} cached per (resolved path, signature)."""
+    try:
+        key = (str(path.resolve()), path_signature(path))  # signature taken before reading
+        hit = server.catalog_cache.get(key)
+        if hit is None:
+            hit = {"rows": tensor_headers(path), "config": model_config(path), "catalog": None}
+            server.catalog_cache.put(key, hit)
+    except (ValueError, OSError) as exc:
+        raise _read_error(mid, path, exc) from exc
+    return hit
+
+
+def h_catalog(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    mid = unquote(m.group(1))
+    path = resolve_or_404(handler.server.models_dir, mid)
+    q = parse_qs(urlsplit(handler.path).query, keep_blank_values=True)
+    layer = None
+    if "layer" in q:
+        if not _DIM_RE.fullmatch(q["layer"][0]) or len(q["layer"][0]) > 9:
+            raise ApiError(400, "layer must be a non-negative integer")
+        layer = int(q["layer"][0])
+    hd = _header_data(handler.server, mid, path)
+    rows, config = hd["rows"], hd["config"]
+    if layer is None:
+        if hd["catalog"] is None:
+            hd["catalog"] = build_catalog(rows)
+        cat = hd["catalog"]
+    else:
+        cat = build_catalog(rows, layer)
+    fmt = "gguf" if path.suffix == ".gguf" else "safetensors"
+    return 200, {"model": {"id": mid, "format": fmt, "tensor_count": len(rows), "config": config}, **cat}
+
+
+_ATTN_QKV = ("q_proj", "k_proj", "v_proj", "attn_q", "attn_k", "attn_v")
+
+
+def h_inspect(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    mid = unquote(m.group(1))
+    raw = parse_qs(urlsplit(handler.path).query, keep_blank_values=True).get("tensor", [])
+    if not raw or not raw[0]:
+        raise ApiError(400, "empty tensor parameter" if raw else "missing tensor parameter")
+    name = raw[0]
+    path = resolve_or_404(handler.server.models_dir, mid)
+    srv = handler.server
+    try:
+        key = (str(path.resolve()), path_signature(path), name)  # signature taken before reading
+    except (ValueError, OSError) as exc:
+        raise _read_error(mid, path, exc) from exc
+    config = model_config(path)
+    res = srv.inspect_cache.get(key)
+    if res is None:
+        res = srv.disk.get("inspect", key)
+    if res is None:
+        try:
+            found = read_tensor(path, name)
+        except UnsupportedDtype as exc:
+            raise ApiError(422, str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise _read_error(mid, path, exc) from exc
+        if found is None:
+            raise ApiError(404, "unknown tensor")
+        shape, values = found
+        gs = None
+        if config and config.get("head_dim") and any(t in name for t in _ATTN_QKV):
+            gs = config["head_dim"]
+        try:
+            with srv.heavy:
+                res = inspect_tensor(shape, values, group_size=gs)
+        except ValueError as exc:
+            raise ApiError(422, f"cannot inspect tensor: {exc}") from exc
+        dtype = next((d for n, d, _ in _header_data(srv, mid, path)["rows"] if n == name), "")
+        res = finite({"name": name, "dtype": dtype, "shape": list(shape), **res})
+        srv.disk.put("inspect", key, res)
+    srv.inspect_cache.put(key, res)
+    out = dict(res)
+    out["config"] = config
+    try:
+        from model_viz import roles
+    except ImportError:  # roles.py is owned by another change
+        roles = None
+    role = None
+    if roles is not None:
+        role = roles.describe_tensor(name, tuple(out["shape"]), out["dtype"], config)
+        out["format"] = roles.explain_format(out["dtype"], None)
+        out["patterns"] = [{**p, "explain": roles.explain_pattern(p, role, config)} for p in out["patterns"]]
+    out["role"] = role
+    return 200, out
+
+
 STATIC_DIR = Path(__file__).parent / "static"
 _JS = b"application/javascript; charset=utf-8"
 STATIC_FILES = {"viewer.js": _JS, "terrain.js": _JS, "model.js": _JS}
@@ -651,6 +743,8 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/channels$"), h_channels),
     ("GET", re.compile(r"^/api/models/([^/]+)/channels/status$"), h_channels_status),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
+    ("GET", re.compile(r"^/api/models/([^/]+)/catalog$"), h_catalog),
+    ("GET", re.compile(r"^/api/models/([^/]+)/inspect$"), h_inspect),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
     ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
@@ -747,6 +841,8 @@ def make_server(models_dir: Path, port: int = 0, cache_dir: Path | None = None) 
                         compute=lambda path, progress=None: model_terrain(path, progress=progress))
     srv.channel_jobs = ChannelJobs(srv.disk, srv.heavy)
     srv.render_cache = RenderCache()
+    srv.catalog_cache = StatsCache()
+    srv.inspect_cache = RenderCache(64)
     return srv
 
 

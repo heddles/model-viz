@@ -896,3 +896,40 @@ def tensor_headers(
         for i in _grouped_headers(path)
         if not decodable_only or _item_ok(i)
     ]
+
+
+_GGUF_STRUCT = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+_GGUF_META_STR = 512  # longer string values are skipped, not stored
+
+
+def gguf_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Scalar key/value metadata (ints, floats, bools, short strings) of a GGUF header.
+
+    Arrays and long strings are skipped. Bounded by the same limits as the tensor parser.
+    Raises ValueError/OSError."""
+    out: dict[str, Any] = {}
+    with Path(path).open("rb") as f:
+        b = _GgufBuf(f, os.fstat(f.fileno()).st_size)
+        if b.take(4) != b"GGUF":
+            raise ValueError("bad GGUF magic")
+        if b.u32() not in (2, 3):
+            raise ValueError("unsupported GGUF version")
+        b.u64()  # tensor count
+        kv_count = b.u64()
+        if kv_count > GGUF_MAX_COUNT or kv_count > b.remaining():
+            raise ValueError("GGUF metadata count is implausible")
+        for _ in range(kv_count):
+            key = b.string()
+            vtype = b.u32()
+            if vtype in _GGUF_STRUCT:
+                fmt = _GGUF_STRUCT[vtype]
+                out[key] = struct.unpack(fmt, b.take(struct.calcsize(fmt)))[0]
+            elif vtype == 8:
+                n = b.u64()
+                if n <= _GGUF_META_STR:
+                    out[key] = b.take(n).decode("utf-8", "replace")
+                else:
+                    b.skip(n)
+            else:
+                _gguf_skip_value(b, vtype, 0)
+    return out
