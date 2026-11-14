@@ -94,12 +94,15 @@ def _local(tmp_path, files):
 
 
 def test_view_model_page(base):  # noqa: F811
+    import json
+    import re
     st, body, h = get(base + "/view/good")
     assert st == 200 and h["Content-Type"] == "text/html; charset=utf-8"
-    for n in ("a", "b"):
-        assert f'<img data-src="/api/models/good/render.png?tensor={n}"' in body
-    assert "float" in body.lower() or "F32" in body
-    assert "2×3" in body and "<img src=" not in body
+    cat = json.loads(re.search(r'<script type="application/json" id="catalog">(.*?)</script>', body, re.S).group(1))
+    names = [it["name"] for ly in cat["layers"] for it in ly["items"]]
+    assert sorted(names) == ["a", "b"]
+    assert "render.png?tensor=" in body and "<img src=" not in body
+    assert "<option" in body and "Heatmap" in body and "Raw render" in body
 
 
 def test_view_model_quoting(tmp_path):
@@ -109,9 +112,8 @@ def test_view_model_quoting(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
-    assert st == 200
-    assert 'data-src="/api/models/my%20model/render.png?tensor=layer%2F0%20w%3Cx%3E"' in body
-    assert "layer/0 w&lt;x&gt;" in body and "<x>" not in body
+    assert st == 200 and 'data-render-url="/api/models/my%20model/render.png?tensor="' in body
+    assert "<x>" not in body and "w\\u003cx\\u003e" in body
 
 
 def test_view_suffixed_id(tmp_path):
@@ -151,19 +153,19 @@ def test_view_model_cache(tmp_path):
 
 
 def test_styled_cards_large_images():
-    import re
-    from model_viz.viewer import render_index, render_model
-
-    rows = [{"name": "w<1>", "dtype": "f32", "shape": [2, 2], "mean": 0.5, "std": 1.0,
-             "l2_norm": 2.0, "zero_fraction": 0.0, "nonfinite_count": 0}]
+    rows = [{"name": "w<1>", "dtype": "f32", "shape": [2, 2]}]
     for page in (render_index([]), render_model("s1", rows)):
-        assert "<style" in page
+        assert "<style" in page and "/static/app.css" in page
         assert "http://" not in page.replace("http://www.w3.org", "")
-        assert "<script" not in page or '<script src="/static/viewer.js"' in page or '<script src="/static/model.js"' in page
+        assert "onclick" not in page and "onload" not in page
     page = render_model("s1", rows)
-    assert '<section class="tensor">' in page and "<h2>w&lt;1&gt;</h2>" in page
-    assert "render.png" in page and "image-rendering:pixelated" in page
-    assert int(re.search(r"section\.tensor img\{[^}]*?width:(\d+)px", page).group(1)) >= 256
+    assert "render.png" in page and "<w" not in page
+    assert "image-rendering" in _css()
+
+
+def _css():
+    from pathlib import Path
+    return (Path(__file__).parent.parent / "src/model_viz/static/app.css").read_text()
 
 
 def test_3d_markup(base):  # noqa: F811
@@ -171,19 +173,20 @@ def test_3d_markup(base):  # noqa: F811
     st, body, _ = get(base + "/view/good")
     assert st == 200
     assert "<canvas" in body and '<script src="/static/viewer.js"' in body
-    assert body.count("<option") == 2
     for tag in re.findall(r"<script[^>]*src=\"([^\"]*)\"", body):
         assert tag.startswith("/") and "://" not in tag
     assert "https://" not in body and "http://" not in body
 
 
 def test_3d_escaping_and_empty(tmp_path):
+    import json
+    import re
     import threading
     from urllib.parse import quote
     from model_viz.server import make_server
     from tests.test_server import A, write_st
     mid = "my model%1"
-    write_st(tmp_path / f"{mid}.safetensors", [('a<b>"&', A)])
+    write_st(tmp_path / f"{mid}.safetensors", [('a<b>"&</script>', A)])
     write_st(tmp_path / "none.safetensors", [])
     srv = make_server(tmp_path, 0)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -191,8 +194,9 @@ def test_3d_escaping_and_empty(tmp_path):
         b = f"http://127.0.0.1:{srv.server_address[1]}"
         st, body, _ = get(b + "/view/" + quote(mid, safe=""))
         assert st == 200
-        assert "<option value=\"a&lt;b&gt;&quot;&amp;\">" in body
-        assert "<b>" not in body
+        assert "<b>" not in body and body.count("</script>") == body.count("<script")
+        cat = json.loads(re.search(r'id="catalog">(.*?)</script>', body, re.S).group(1))
+        assert cat["layers"][0]["items"][0]["name"] == 'a<b>"&</script>'
         assert f'data-model="{quote(mid, safe="")}"' in body
         st, body, _ = get(b + "/view/none")
         assert 'id="gl"' not in body and "No tensors." in body
@@ -208,7 +212,7 @@ def test_static_js(base):  # noqa: F811
     st, body, h = get(base + "/static/viewer.js")
     assert st == 200 and h["Content-Type"].startswith("application/javascript")
     low = body.lower()
-    for s in ('getcontext("webgl")', "pointerdown", "pointermove", "pointerup", "/shape?tensor="):
+    for s in ('getcontext("webgl")', "pointerdown", "pointermove", "pointerup"):
         assert s in low
     st, body, _ = get(base + "/static/viewer.js", "HEAD")
     assert st == 200 and body == ""
@@ -274,11 +278,8 @@ def test_index_compare_link(tmp_path):
 def test_header_only_markup_and_lazy_groups(base):  # noqa: F811
     st, body, _ = get(base + "/view/good")
     assert st == 200
-    assert "<img src=" not in body and 'data-src="/api/models/good/render.png?tensor=a"' in body
-    assert '<details class="layer-group"' in body and "<details class=\"layer-group\" open" not in body
-    assert '<script src="/static/model.js"' in body
+    assert "<img src=" not in body and "<details" not in body and 'data-stat="mean"' not in body
     assert 'data-status-url="/api/models/good/terrain/status"' in body
-    assert 'data-stat="mean"' in body
 
 
 def test_static_scripts_progress_hooks(base):  # noqa: F811
@@ -408,3 +409,57 @@ def test_view_and_api_tensor_error_count(tmp_path):
     assert ents["mm"]["tensor_count"] == (len(rows["tensors"]) if isinstance(rows, dict) else len(rows))
     assert 'href="/view/mm">mm</a> <span class="tensor-errors">' in view
     assert 'href="/view/ok">ok</a></li>' in view
+
+
+
+def _cat(n_layers, n_exp):
+    layers = []
+    for l in range(n_layers):
+        items = [{"kind": "family", "template": f"model.layers.{l}.mlp.experts.{{E}}.{p}.weight", "label": f"experts.{{E}}.{p}",
+                  "count": n_exp, "first": 0, "last": n_exp - 1, "dtypes": ["NVFP4"], "shape": [4, 4], "group": "experts"}
+                 for p in ("gate_proj", "up_proj", "down_proj")]
+        items.append({"kind": "tensor", "name": f"model.layers.{l}.self_attn.q_proj.weight", "label": "self_attn.q_proj.weight",
+                      "dtype": "BF16", "shape": [4, 4], "group": "attention"})
+        layers.append({"layer": l, "label": f"Layer {l}", "hidden_aux": 0, "items": items})
+    return {"model": {"id": "m", "format": "safetensors", "tensor_count": n_layers * (3 * n_exp + 1), "config": None,
+                      "describe": {"title": "M <b>", "facts": [["Layers", str(n_layers)]], "what": "w"}},
+            "tensor_count": n_layers * (3 * n_exp + 1), "layers": layers}
+
+
+def test_catalog_embedded_escaped_and_small():
+    import json
+    import re
+    cat = _cat(3, 256)
+    cat["layers"][0]["items"][3]["name"] = "evil</script><script>alert(1)</script>"
+    rows = [{"name": "x", "dtype": "F32", "shape": [1]}]
+    page = render_model("m", rows, catalog=cat)
+    assert page.count("</script>") == page.count("<script")
+    got = json.loads(re.search(r'<script type="application/json" id="catalog">(.*?)</script>', page, re.S).group(1))
+    assert got["layers"][0]["items"][3]["name"].startswith("evil</script>")
+    assert "M &lt;b&gt;" in page and "<b>" not in page
+    big = render_model("m", rows, catalog=_cat(40, 256))
+    assert len(big.encode()) < 100_000
+    assert "model.layers.39.self_attn.q_proj.weight" in big
+
+
+def test_catalog_layer_filter_and_fallback():
+    from model_viz.viewer import build_fallback_catalog
+    cat = _cat(3, 8)
+    page = render_model("m", [{"name": f"model.layers.{i}.self_attn.q_proj.weight", "dtype": "F32", "shape": [2, 2]}
+                              for i in range(3)], layer=1, catalog=cat)
+    head = page.split("Gallery")[0]
+    assert "model.layers.1.self_attn" in head and "model.layers.0.self_attn" not in head
+    assert 'data-layer="1"' in page and "Gallery" in page
+    rows = [{"name": f"model.layers.{l}.mlp.experts.{e}.down_proj.weight", "dtype": "F32", "shape": [2, 2]}
+            for l in range(2) for e in range(256)]
+    fb = build_fallback_catalog("m", rows)
+    assert [len(ly["items"]) for ly in fb["layers"]] == [1, 1] and fb["layers"][0]["items"][0]["count"] == 256
+    small = build_fallback_catalog("m", rows[:3])
+    assert [it["kind"] for it in small["layers"][0]["items"]] == ["tensor"] * 3
+
+
+def test_page_size_70k_tensors():
+    rows = [{"name": f"model.layers.{l}.mlp.experts.{e}.{p}.weight", "dtype": "U8", "shape": [4, 4]}
+            for l in range(90) for e in range(256) for p in ("gate_proj", "up_proj", "down_proj")][:70_000]
+    page = render_model("big", rows)
+    assert len(page.encode()) < 400_000 and "render.png" in page

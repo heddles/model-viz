@@ -1,0 +1,212 @@
+/* Right-hand panel: what the selected tensor is, how to read the picture, what stands out, numbers. */
+(function () {
+  "use strict";
+  var MV = window.MV, panel = document.getElementById("panel");
+  if (!MV || !panel) return;
+  var S = MV.state, esc = MV.esc, histLog = false, pending = null;
+
+  function reEsc(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
+  // Glossary: wrap the first occurrence of each term, per card. Escaping happens on the pieces
+  // between matches, so server text can never inject markup.
+  function glossify(text, gloss, used) {
+    text = text == null ? "" : String(text);
+    var terms = gloss ? Object.keys(gloss).filter(function (k) { return k && typeof gloss[k] === "string"; }) : [];
+    if (!terms.length) return esc(text);
+    terms.sort(function (a, b) { return b.length - a.length; });
+    var rx = new RegExp("(?<![A-Za-z0-9])(" + terms.map(reEsc).join("|") + ")(?![A-Za-z0-9])", "gi");
+    var out = "", last = 0, m;
+    while ((m = rx.exec(text))) {
+      var key = terms.filter(function (t) { return t.toLowerCase() === m[1].toLowerCase(); })[0];
+      if (!key || used[key]) continue;
+      used[key] = 1;
+      out += esc(text.slice(last, m.index)) + '<span class="gl" tabindex="0" data-def="' + esc(gloss[key]) + '">' + esc(m[1]) + "</span>";
+      last = m.index + m[1].length;
+    }
+    return out + esc(text.slice(last));
+  }
+
+  function conf(c) {
+    c = String(c || "not known");
+    return '<span class="conf" data-c="' + esc(c) + '">' + esc(c) + "</span>";
+  }
+  function skeleton(name) {
+    panel.innerHTML = '<h2 class="title">Loading…</h2><p class="muted mono small">' + esc(name || "") + "</p>" +
+      '<div class="skel" style="width:90%"></div><div class="skel" style="width:75%"></div><div class="skel" style="width:82%"></div>' +
+      '<div class="skel" style="height:5em;margin-top:1.4rem"></div><div class="skel" style="width:60%"></div><div class="skel" style="width:70%"></div>';
+  }
+
+  function where(p, d) {
+    var rs = p.ranges && p.ranges.length ? p.ranges : (p.indices || []).map(function (i) { return [i, i]; });
+    if (!p.axis || !rs.length) return "";
+    var noun = p.axis === "row" ? "row" : "column";
+    var shown = rs.slice(0, 4).map(function (r) { return MV.range(r[0], r[1]); }).join(", ");
+    return noun + (rs.length > 1 || rs[0][0] !== rs[0][1] ? "s " : " ") + shown + (rs.length > 4 ? " and " + (rs.length - 4) + " more" : "");
+  }
+
+  function patternCard(p, i, d, gloss) {
+    var ex = p.explain || {}, used = {};
+    var loc = where(p, d), ratio = typeof p.ratio === "number" && isFinite(p.ratio) ? "about ×" + MV.fmt(p.ratio, 2) + " the typical level" : "";
+    var meta = [loc, ratio].filter(Boolean).join(" · ");
+    var guide = typeof ex.guide === "string" && /^[A-Za-z0-9_-]+$/.test(ex.guide) ? ex.guide : "";
+    return '<div class="pcard" data-i="' + i + '">' +
+      '<div class="hl">' + glossify(ex.headline || p.kind || "Pattern", gloss, used) + "</div>" +
+      (meta ? '<div class="muted small mono">' + esc(meta) + "</div>" : "") +
+      '<p style="margin:.4rem 0 0">' + glossify(ex.meaning || "", gloss, used) + "</p>" +
+      '<div class="acts">' + conf(ex.confidence) +
+      (p.axis ? '<button type="button" data-show="' + i + '" aria-pressed="false">Show me</button>' : '<span class="muted small">no single place to point to</span>') +
+      (guide ? '<a href="/guide#' + esc(guide) + '">Learn more</a>' : "") + "</div></div>";
+  }
+
+  function statRow(k, v) { return "<tr><td>" + k + "</td><td>" + v + "</td></tr>"; }
+  function numbers(d) {
+    var s = d.stats || {};
+    var left = [["mean", MV.fmt(s.mean, 3)], ["std", MV.fmt(s.std, 3)], ["RMS", MV.fmt(s.rms, 3)], ["peak |w|", MV.fmt(s.maxabs, 3)], ["min", MV.fmt(s.min, 3)]];
+    var right = [["max", MV.fmt(s.max, 3)], ["zero fraction", MV.fmt(s.zero_fraction, 3)], ["non-finite", MV.int(s.nonfinite_count)],
+                 ["kurtosis", MV.fmt(s.kurtosis, 3)], ["elements", MV.int(s.numel)]];
+    return '<div class="nums-grid"><table class="nums">' + left.map(function (r) { return statRow(r[0], r[1]); }).join("") +
+      '</table><table class="nums">' + right.map(function (r) { return statRow(r[0], r[1]); }).join("") + "</table></div>";
+  }
+
+  function histogram(d) {
+    var h = d.histogram;
+    if (!h || !h.counts || !h.counts.length || !h.edges || h.edges.length !== h.counts.length + 1) return "";
+    var W = 360, H = 104, pl = 4, pr = 4, pt = 8, pb = 22, n = h.counts.length, pw = W - pl - pr, ph = H - pt - pb;
+    var f = function (c) { return histLog ? Math.log1p(c) : c; }, mx = 0, i;
+    for (i = 0; i < n; i++) mx = Math.max(mx, f(h.counts[i]));
+    mx = mx || 1;
+    var lo = h.edges[0], hi = h.edges[n], span = hi - lo || 1, bars = "";
+    for (i = 0; i < n; i++) {
+      var x = pl + (h.edges[i] - lo) / span * pw, w = Math.max(.8, (h.edges[i + 1] - h.edges[i]) / span * pw - (n < 120 ? .8 : 0));
+      var bh = f(h.counts[i]) / mx * ph;
+      if (h.counts[i] > 0) bh = Math.max(bh, 1);
+      bars += '<rect x="' + x.toFixed(2) + '" y="' + (pt + ph - bh).toFixed(2) + '" width="' + w.toFixed(2) + '" height="' + bh.toFixed(2) + '"><title>' +
+        esc(MV.fmt(h.edges[i], 3) + " to " + MV.fmt(h.edges[i + 1], 3) + ": " + MV.int(h.counts[i])) + "</title></rect>";
+    }
+    var zero = lo < 0 && hi > 0 ? '<line x1="' + (pl + (0 - lo) / span * pw).toFixed(2) + '" x2="' + (pl + (0 - lo) / span * pw).toFixed(2) + '" y1="' + pt + '" y2="' + (pt + ph) + '" stroke="#9aa4b2" stroke-dasharray="3 3"/>' : "";
+    var zl = lo < 0 && hi > 0 ? '<text x="' + (pl + (0 - lo) / span * pw).toFixed(2) + '" y="' + (H - 6) + '" text-anchor="middle">0</text>' : "";
+    return '<div class="hist"><div class="row small muted" style="justify-content:space-between;margin-bottom:.2rem"><span>Distribution of values</span>' +
+      '<label class="check" style="display:inline-flex;gap:.3rem;align-items:center"><input type="checkbox" id="hist-log"' + (histLog ? " checked" : "") + "> log counts</label></div>" +
+      '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="Histogram of the values of this tensor" font-size="10" fill="#9aa4b2">' +
+      '<g fill="#6f8fb3">' + bars + "</g>" + zero +
+      '<line x1="' + pl + '" x2="' + (W - pr) + '" y1="' + (pt + ph) + '" y2="' + (pt + ph) + '" stroke="#323a47"/>' +
+      '<text x="' + pl + '" y="' + (H - 6) + '">' + esc(MV.fmt(lo, 3)) + "</text>" + zl +
+      '<text x="' + (W - pr) + '" y="' + (H - 6) + '" text-anchor="end">' + esc(MV.fmt(hi, 3)) + "</text>" +
+      '<text x="' + (W - pr) + '" y="' + (pt + 6) + '" text-anchor="end">' + (histLog ? "log " : "") + "tallest bar: " + esc(MV.int(Math.max.apply(null, h.counts))) + "</text></svg></div>";
+  }
+
+  /* ---- model-wide channels --------------------------------------------- */
+  function channelHtml(d) {
+    var c = S.channels, pats = (d.patterns || []).filter(function (p) { return p.axis; });
+    if (!pats.length || c.state === "none" || c.state === "unknown" || c.state === "error") return "";
+    if (c.state === "computing") {
+      return '<div class="chbox muted small" role="status">Scanning the model for outlier channels… ' + Math.round((c.progress || 0) * 100) + "%</div>";
+    }
+    var cd = c.data;
+    if (!cd || !cd.channels) return "";
+    var byCh = {};
+    cd.channels.forEach(function (x) { byCh[x.channel] = x; });
+    var out = [], seen = {};
+    pats.forEach(function (p) {
+      var size = p.axis === "col" ? d.cols : d.rows;
+      if (size !== cd.hidden_size) return;
+      var idx = p.indices && p.indices.length ? p.indices : [];
+      if (!idx.length) (p.ranges || []).forEach(function (r) { for (var k = r[0]; k <= r[1] && idx.length < 400; k++) idx.push(k); });
+      idx.forEach(function (ch) {
+        var x = byCh[ch];
+        if (!x || seen[ch]) return;
+        seen[ch] = 1;
+        var ts = cd.tensors_scanned || {}, t = [];
+        if (x.high_in) t.push("<b>" + MV.int(x.high_in) + "</b> of " + MV.int(ts.readers) + " tensors that read the hidden state");
+        if (x.writer_high_in) t.push("<b>" + MV.int(x.writer_high_in) + "</b> of " + MV.int(ts.writers) + " tensors that write to it");
+        if (!t.length) return;
+        var s = "Channel <b>" + MV.int(ch) + "</b> is unusually large in " + t.join(" and in ") + ": a model-wide outlier channel.";
+        if (x.norm_ratio > 1.5) s += " Its norm gain is ×" + MV.fmt(x.norm_ratio, 2) + " the median.";
+        var ex = (x.examples || []).slice(0, 5).map(function (e) {
+          return '<button type="button" class="ex" data-pick="' + esc(e[0]) + '" data-ch="' + ch + '">' + esc(e[0]) + " · ×" + esc(MV.fmt(e[1], 2)) + "</button>";
+        }).join("");
+        out.push('<div class="chbox">' + s + (ex ? '<div class="muted small" style="margin-top:.4rem">Where it shows up most (click to open):</div>' + ex : "") + "</div>");
+      });
+    });
+    return out.slice(0, 4).join("");
+  }
+  function refreshChannels() {
+    var box = document.getElementById("ch-box");
+    if (box && S.data) {
+      box.innerHTML = channelHtml(S.data);
+      box.parentNode.hidden = !box.innerHTML;
+    }
+  }
+
+  /* ---- render -------------------------------------------------------------- */
+  function render(d) {
+    var gloss = d.glossary && typeof d.glossary === "object" ? d.glossary : null, role = d.role || {}, fmt = d.format || {};
+    var used = {};
+    var shape = (d.shape || []).join("×") || "scalar";
+    var h = '<h2 class="title">' + esc(role.title || d.name) + "</h2>" +
+      '<div class="chips" style="margin:0 0 .7rem">' + '<span class="chip">' + esc(d.dtype || "") + '</span><span class="chip">shape ' + esc(shape) + "</span>" +
+      (d.orientation ? '<span class="chip">' + esc(d.orientation) + "</span>" : "") + "</div>";
+    if (role.what) h += "<p>" + glossify(role.what, gloss, used) + "</p>";
+    var how = [];
+    if (role.reading) how.push("<p style=\"margin:0 0 .5rem\">" + glossify(role.reading, gloss, used) + "</p>");
+    var dl = "";
+    if (role.rows) dl += "<dt>Rows</dt><dd>" + glossify(role.rows, gloss, used) + "</dd>";
+    if (role.cols) dl += "<dt>Columns</dt><dd>" + glossify(role.cols, gloss, used) + "</dd>";
+    if (dl) how.push("<dl>" + dl + "</dl>");
+    how.push('<p class="muted small" style="margin:.5rem 0 0">Each cell of the heatmap is a block of weights; hover it for the numbers. Colour bar and axes show real values and real row and column indices.</p>');
+    h += '<section><h3>How to read this picture</h3><div class="how">' + how.join("") + "</div></section>";
+
+    var pats = d.patterns || [];
+    h += "<section><h3>What stands out</h3>";
+    if (pats.length) h += pats.map(function (p, i) { return patternCard(p, i, d, gloss); }).join("");
+    else h += '<div class="pcard"><div class="hl">Nothing unusual by our checks</div><p class="muted" style="margin:.3rem 0 0">We looked for rows or columns whose size is far from the typical level, ' +
+      "blocks of exactly zero, and values that are not numbers. None were found, so the picture is mostly smooth texture.</p></div>";
+    h += "</section>";
+    h += '<section hidden><h3>Model-wide channels</h3><div id="ch-box"></div></section>';
+    if (fmt.headline || fmt.meaning) {
+      var u2 = {};
+      h += "<section><h3>Format</h3><div class=\"pcard\"><div class=\"hl\">" + glossify(fmt.headline || "", gloss, u2) + "</div>" +
+        (fmt.meaning ? "<p style=\"margin:.3rem 0 0\">" + glossify(fmt.meaning, gloss, u2) + "</p>" : "") +
+        (fmt.confidence ? '<div class="acts">' + conf(fmt.confidence) + "</div>" : "") + "</div></section>";
+    }
+    h += "<section><h3>Numbers</h3>" + numbers(d) + '<div id="hist-box">' + histogram(d) + "</div></section>";
+    panel.innerHTML = h;
+    refreshChannels();
+    panel.scrollTop = 0;
+  }
+
+  panel.addEventListener("click", function (ev) {
+    var t = ev.target;
+    if (!t || !t.closest) return;
+    var show = t.closest("[data-show]");
+    if (show && S.data) {
+      var i = Number(show.getAttribute("data-show")), p = (S.data.patterns || [])[i];
+      var on = !(S.hl && S.hl.pi === i);
+      S.hl = on && p ? { pi: i, axis: p.axis, indices: p.indices, ranges: p.ranges } : null;
+      Array.prototype.forEach.call(panel.querySelectorAll(".pcard"), function (c) { c.classList.remove("active"); });
+      Array.prototype.forEach.call(panel.querySelectorAll("[data-show]"), function (b) { b.setAttribute("aria-pressed", "false"); b.textContent = "Show me"; });
+      if (on) { show.closest(".pcard").classList.add("active"); show.setAttribute("aria-pressed", "true"); show.textContent = "Hide"; }
+      MV.emit("hl");
+      return;
+    }
+    var pick = t.closest("[data-pick]");
+    if (pick) { pending = Number(pick.getAttribute("data-ch")); MV.select(pick.getAttribute("data-pick")); }
+    var lg = t.closest("#hist-log");
+    if (lg) { histLog = lg.checked; document.getElementById("hist-box").innerHTML = histogram(S.data); }
+  });
+
+  MV.on("selecting", function (name) { skeleton(name); });
+  MV.on("error", function (e) {
+    panel.innerHTML = '<h2 class="title">Could not load this tensor</h2><div class="err" role="alert">' + esc(e) + "</div>" +
+      '<p class="muted small">Pick another tensor, or reload the page to try again.</p>';
+  });
+  MV.on("data", function (d) {
+    render(d);
+    if (pending != null) {
+      var cd = S.channels.data, hs = cd && cd.hidden_size, axis = d.cols === hs ? "col" : (d.rows === hs ? "row" : null);
+      if (axis) { S.hl = { pi: -1, axis: axis, indices: [pending], ranges: [[pending, pending]] }; MV.emit("hl"); }
+      pending = null;
+    }
+  });
+  MV.on("channels", refreshChannels);
+})();
