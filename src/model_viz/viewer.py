@@ -95,7 +95,9 @@ def _item(e: dict) -> str:
     i = e["id"]
     if e.get("error") is not None:
         return f'<li>{html.escape(i)} <span class="unreadable">(unreadable: {html.escape(str(e["error"]))})</span></li>'
-    return f'<li><a href="/view/{quote(i, safe="")}">{html.escape(i)}</a></li>'
+    n = e.get("tensor_error_count") or 0
+    extra = f' <span class="tensor-errors">({n} tensor error{"s" if n != 1 else ""})</span>' if n > 0 else ""
+    return f'<li><a href="/view/{quote(i, safe="")}">{html.escape(i)}</a>{extra}</li>'
 
 
 def render_index(entries: list[dict]) -> str:

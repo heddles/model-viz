@@ -84,7 +84,7 @@ def test_listing(mk):
     _, ents = mk().js("/api/models")
     by = {e["id"]: e for e in ents}
     assert set(by) == {"m", "x-00001-of-00002", "p"}
-    assert by["m"] == {"id": "m", "format": "safetensors", "tensor_count": 3}
+    assert by["m"] == {"id": "m", "format": "safetensors", "tensor_count": 3, "tensor_error_count": 0}
 
 
 def test_tensor_order_and_filtering(mk):

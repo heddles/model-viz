@@ -71,7 +71,7 @@ def test_list(base):
         assert isinstance(by[k]["error"], str)
     assert req(base + "/api/models/good/tensors")[0] == 200
     assert "error" in by["g1"] and by["g1"]["format"] == "gguf"
-    assert by["good"] == {"id": "good", "format": "safetensors", "tensor_count": 2}
+    assert by["good"] == {"id": "good", "format": "safetensors", "tensor_count": 2, "tensor_error_count": 0}
     assert "error" in by["bad"]
 
 
@@ -825,7 +825,7 @@ def _bad_files():
 def test_model_detail_and_errors(base):
     lst = {e["id"]: e for e in req(base + "/api/models")[1]}
     assert req(base + "/api/models/good")[:2] == (200, lst["good"])
-    assert set(lst["good"]) == {"id", "format", "tensor_count"}
+    assert set(lst["good"]) == {"id", "format", "tensor_count", "tensor_error_count"}
     st, body, _ = req(base + "/api/models/bad")
     assert st == 422 and body == {"error": lst["bad"]["error"]}
     for ep in ("shape", "shape?tensor=a", "render.png", "render.png?tensor=a"):

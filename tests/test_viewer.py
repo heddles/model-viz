@@ -42,12 +42,16 @@ def test_view_empty_vs_valid(tmp_path):
 
 
 def test_shared_stem_uses_resolved_entry(tmp_path):
-    from model_viz.server import view_entries
+    from model_viz.server import make_server, view_entries
     from tests.test_server import A, write_st
     write_st(tmp_path / "m.safetensors", [("a", A)])
     (tmp_path / "m.gguf").write_bytes(b"GGUF")
     from model_viz.server import resolve
-    ids = {e["id"] for e in view_entries(tmp_path)}
+    srv = make_server(tmp_path, 0)
+    try:
+        ids = {e["id"] for e in view_entries(srv)}
+    finally:
+        srv.server_close()
     assert ids == {"m.safetensors", "m.gguf"}
     assert all(resolve(tmp_path, i) is not None for i in ids)
 
@@ -366,3 +370,41 @@ def test_render_findings_unit():
                                         "steps": [{"after_layer": 2, "before_layer": 3, "jump": -0.5}]}})
     assert "channels 40 to 56" in out and "layer 2 and layer 3: jumps down" in out
     assert "<section" in render_model("m", [{"name": "a", "dtype": "F32", "shape": [1]}])
+
+
+def test_render_index_tensor_errors():
+    out = render_index([{"id": "a", "tensor_error_count": 2}, {"id": "b", "tensor_error_count": 0}, {"id": "c"}])
+    assert '<a href="/view/a">a</a> <span class="tensor-errors">(2 tensor errors)</span>' in out
+    assert out.count("tensor error") == 1
+    assert "(1 tensor error)" in render_index([{"id": "a", "tensor_error_count": 1}])
+
+
+def test_view_and_api_tensor_error_count(tmp_path):
+    import json
+    import threading
+    from model_viz.server import make_server
+    from tests.test_mxfp8 import _mismatch_file
+    from tests.test_server import A, write_st
+    write_st(tmp_path / "ok.safetensors", [("a", A)])
+    _mismatch_file(tmp_path / "mm.safetensors")
+    (tmp_path / "empty.safetensors").write_bytes(b"")
+    srv = make_server(tmp_path, 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    b = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        ents = {e["id"]: e for e in json.loads(get(b + "/api/models")[1])}
+        _, view, _ = get(b + "/view")
+        st, one, _ = get(b + "/api/models/mm")
+        rows = json.loads(get(b + "/api/models/mm/tensors")[1])
+        st_e, _, _ = get(b + "/api/models/empty")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert ents["ok"]["tensor_error_count"] == 0
+    assert ents["mm"]["tensor_error_count"] >= 1 and "error" not in ents["mm"]
+    assert "error" in ents["empty"] and "tensor_error_count" not in ents["empty"]
+    assert json.loads(one)["tensor_error_count"] == ents["mm"]["tensor_error_count"]
+    assert st_e == 422
+    assert ents["mm"]["tensor_count"] == (len(rows["tensors"]) if isinstance(rows, dict) else len(rows))
+    assert 'href="/view/mm">mm</a> <span class="tensor-errors">' in view
+    assert 'href="/view/ok">ok</a></li>' in view
