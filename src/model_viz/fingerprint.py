@@ -26,6 +26,15 @@ def _has(name: str, *tokens: str) -> bool:
     return any(re.search(rf"(?:^|[._]){re.escape(t)}(?:[._]|$)", name) for t in tokens)
 
 
+def layer_of(name: str) -> int | None:
+    """Layer number of a tensor name (same rule as ``classify(name)[0]``, but cheap)."""
+    for rx in _LAYER_RES:
+        m = rx.search(name)
+        if m:
+            return int(m.group(1))
+    return None
+
+
 def classify(name: str) -> tuple[int | None, str]:
     layer = None
     rest = name

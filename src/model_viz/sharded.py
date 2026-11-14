@@ -60,13 +60,28 @@ def _load_weight_map(index: Path) -> dict:
     return wm
 
 
+_INDEX_CACHE: dict[tuple, dict[str, str]] = {}  # validated weight maps, treated as read-only
+_INDEX_CACHE_MAX = 4
+
+
 def _parse_index(index: Path) -> dict[str, str]:
+    try:
+        st = os.lstat(index)
+        key = (str(index), st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        key = None
+    if key is not None and key in _INDEX_CACHE:
+        return _INDEX_CACHE[key]
     wm = _load_weight_map(index)
     for k, v in wm.items():
         if not isinstance(v, str):
             raise ValueError(f"weight_map value for {k!r} must be a string")
         if not _valid_shard_path(v):
             raise ValueError(f"weight_map value {v!r} is not a relative .safetensors path")
+    if key is not None:
+        while len(_INDEX_CACHE) >= _INDEX_CACHE_MAX:
+            _INDEX_CACHE.pop(next(iter(_INDEX_CACHE)))
+        _INDEX_CACHE[key] = wm
     return wm
 
 
