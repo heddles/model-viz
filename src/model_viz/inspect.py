@@ -26,6 +26,9 @@ SAMPLE_CAP = 4 << 20
 DISTINCT_SAMPLE = 65536
 HIST_BINS = 64
 MAX_PATTERN_ITEMS = 8
+HEAVY_TAIL_MIN_RATIO = 6.0   # peak / RMS; high kurtosis alone also fires on very tight distributions
+HEAVY_TAIL_MIN_ELEMS = 4096
+VALUES_CAP = 65536           # 1-D tensors up to this size ship every channel value
 
 
 def _b64(a: np.ndarray) -> str:
@@ -233,7 +236,8 @@ def inspect_tensor(shape: tuple[int, ...], values: Any, max_grid: int = 256, max
     if distinct <= 512 and numel > 4096:
         patterns.append({"kind": "discrete_levels", "axis": None, "indices": [], "ranges": [],
                          "ratio": float(distinct), "count": distinct})
-    if kurt > 10 and rms and math.isfinite(rms):
+    if (numel >= HEAVY_TAIL_MIN_ELEMS and kurt > 10 and rms and math.isfinite(rms)
+            and math.isfinite(maxabs) and maxabs / rms >= HEAVY_TAIL_MIN_RATIO):
         k_sigma = np.abs(sample - mean) > 6 * std if std > 0 else np.zeros(sample.size, bool)
         over = int(round(float(k_sigma.sum()) * (n_fin / max(sample.size, 1))))
         patterns.append({"kind": "heavy_tail", "axis": None, "indices": [], "ranges": [],
@@ -246,7 +250,11 @@ def inspect_tensor(shape: tuple[int, ...], values: Any, max_grid: int = 256, max
         if gp:
             patterns.append(gp)
 
-    return {
+    channel_values = None
+    if len(shape) <= 1 and numel <= VALUES_CAP:
+        channel_values = _b64(_read_rows(values, 0, 1, cols)[0])
+
+    out = {
         "rows": rows, "cols": cols,
         "orientation": {"rows": "output features (shape[0])", "cols": "input features (product of shape[1:])"},
         "grid": grid,
@@ -254,3 +262,6 @@ def inspect_tensor(shape: tuple[int, ...], values: Any, max_grid: int = 256, max
         "col_profile": profile(col_sq, col_max, rows, max_profile, col_med),
         "stats": stats, "histogram": histogram, "distinct_sample": distinct, "patterns": patterns,
     }
+    if channel_values is not None:
+        out["values"] = channel_values  # exact per-channel values (float32, little endian), signed
+    return out

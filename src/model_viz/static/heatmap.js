@@ -44,17 +44,20 @@
   }
 
   function updateLegend() {
-    var d = S.data;
-    if (!d || !d.grid || is1D(d)) { var g0 = legend.getContext("2d"); g0.clearRect(0, 0, legend.width, legend.height); legend.style.visibility = "hidden"; return; }
+    var d = S.data, oneD = !!d && is1D(d);
+    ["color-wrap", "compress-wrap"].forEach(function (id) { var el = document.getElementById(id); if (el) el.hidden = oneD; });
+    if (!d || !d.grid || oneD) { var g0 = legend.getContext("2d"); g0.clearRect(0, 0, legend.width, legend.height); legend.style.visibility = "hidden"; return; }
     legend.style.visibility = "visible";
     var mode = S.tab === "3d" ? "mean" : S.colorBy;
     MV.drawLegend(legend, mode, MV.scaleMax(d, mode), S.compress);
   }
 
   /* ---- 2-D heatmap ---------------------------------------------------- */
+  function groupsOf(gp) { return gp && gp.size && gp.count > 1 && gp.count <= 400 ? gp : null; }
   function layout2d(d, W) {
-    var narrow = W < 520;
-    var o = { padL: 62, padT: 40, gap: 8, stripW: narrow ? 46 : 74, stripH: 60, padR: 6, padB: 6 };
+    var narrow = W < 520, role = d.role || {};
+    var rg = groupsOf(role.row_groups), cg = groupsOf(role.col_groups);
+    var o = { padL: 62 + (rg ? 50 : 0), tickX: 55, padT: 40 + (cg ? 14 : 0), gap: 8, stripW: narrow ? 46 : 74, stripH: 60, padR: 6, padB: 6 };
     o.plotW = Math.max(120, W - o.padL - o.stripW - o.gap - o.padR);
     var R = d.rows, C = d.cols;
     o.plotH = Math.max(150, Math.min(500, o.plotW * R / C));
@@ -102,9 +105,9 @@
     for (k = 0; k < o.R; k += step) {
       var y = o.padT + k / o.R * o.plotH;
       g.beginPath(); g.moveTo(o.padL - 4, Math.round(y) + .5); g.lineTo(o.padL, Math.round(y) + .5); g.stroke();
-      if (y < o.padT + o.plotH - 14) g.fillText(MV.int(k), o.padL - 7, y + 1);
+      if (y < o.padT + o.plotH - 14) g.fillText(MV.int(k), o.tickX, y + 1);
     }
-    g.fillText(MV.int(o.R), o.padL - 7, o.padT + o.plotH - 1);
+    g.fillText(MV.int(o.R), o.tickX, o.padT + o.plotH - 1);
     // col ticks (top)
     var cstep = niceStep(o.C / Math.max(2, Math.floor(o.plotW / 62)));
     g.textAlign = "center"; g.textBaseline = "alphabetic";
@@ -123,29 +126,30 @@
     g.restore();
   }
 
+  // Group (head) separators: hairlines at low alpha so the data dominates, labels in the margin.
   function groups2d(g, d, o) {
-    var role = d.role || {};
-    g.font = "10px system-ui, sans-serif"; g.textBaseline = "middle";
+    var role = d.role || {}, dpr = window.devicePixelRatio || 1;
+    g.font = "10px system-ui, sans-serif";
     [["row_groups", true], ["col_groups", false]].forEach(function (p) {
-      var gp = role[p[0]];
-      if (!gp || !gp.size || !(gp.count > 1)) return;
+      var gp = groupsOf(role[p[0]]);
+      if (!gp) return;
       var total = p[1] ? o.R : o.C, span = p[1] ? o.plotH : o.plotW, px = span * gp.size / total;
-      if (px < 3.5 || gp.count > 400) return;
-      var every = Math.max(1, Math.ceil((p[1] ? 30 : 70) / px));
-      g.strokeStyle = "rgba(255,255,255,.16)"; g.lineWidth = 1;
-      for (var k = 0; k < gp.count; k++) {
-        var pos = Math.round(k * px) + .5;
-        if (k > 0) {
-          g.beginPath();
-          if (p[1]) { g.moveTo(o.padL, o.padT + pos); g.lineTo(o.padL + o.plotW, o.padT + pos); }
-          else { g.moveTo(o.padL + pos, o.padT); g.lineTo(o.padL + pos, o.padT + o.plotH); }
-          g.stroke();
-        }
-        if (k % every === 0) {
-          var label = (gp.label || "group") + " " + k;
-          if (p[1]) { g.textAlign = "left"; halo(g, label, o.padL + 4, o.padT + k * px + Math.min(7, px / 2)); }
-          else { g.textAlign = "left"; halo(g, label, o.padL + k * px + 3, o.padT + 8 + (k / every % 2) * 0); }
-        }
+      if (px < 3) return;
+      var every = Math.max(1, Math.ceil((p[1] ? 26 : 64) / px));
+      g.strokeStyle = "rgba(255,255,255,.11)"; g.lineWidth = 1 / dpr;
+      for (var k = 1; k < gp.count; k++) {
+        var pos = k * px;
+        if (pos >= span - .5) break;
+        g.beginPath();
+        if (p[1]) { g.moveTo(o.padL, o.padT + pos); g.lineTo(o.padL + o.plotW, o.padT + pos); }
+        else { g.moveTo(o.padL + pos, o.padT); g.lineTo(o.padL + pos, o.padT + o.plotH); }
+        g.stroke();
+      }
+      g.fillStyle = "#8f9aab";
+      for (k = 0; k < gp.count; k += every) {
+        var label = (gp.label || "group") + " " + k;
+        if (p[1]) { g.textAlign = "right"; g.textBaseline = "middle"; g.fillText(label, o.padL - 7, o.padT + k * px + Math.min(px, 20) / 2); }
+        else { g.textAlign = "left"; g.textBaseline = "alphabetic"; g.fillText(label, o.padL + k * px + 2, o.padT - 22); }
       }
     });
   }
@@ -219,8 +223,9 @@
     var H = 340, padL = 58, padR = 10, padT = 26, padB = 40, pw = W - padL - padR, ph = H - padT - padB;
     var g = MV.setupCanvas(base, W, H); MV.setupCanvas(cv, W, H);
     g.clearRect(0, 0, W, H);
-    var vals, peak, n, bin;
-    if (d.grid && d.grid.meanA) { vals = d.grid.meanA; peak = d.grid.maxabsA; n = vals.length; bin = d.grid.rows === 1 ? d.grid.col_block : d.grid.row_block; }
+    var vals, peak, n, bin, exact = !!(d.valuesA && d.valuesA.length);
+    if (exact) { vals = d.valuesA; peak = null; n = vals.length; bin = 1; }
+    else if (d.grid && d.grid.meanA) { vals = d.grid.meanA; peak = d.grid.maxabsA; n = vals.length; bin = d.grid.rows === 1 ? d.grid.col_block : d.grid.row_block; }
     else { vals = d.col_profile.rmsA; peak = d.col_profile.maxabsA; n = vals.length; bin = d.col_profile.bin; }
     var N = d.shape && d.shape.length === 1 ? d.shape[0] : Math.max(d.rows, d.cols);
     var lo = 0, hi = 0, i;
@@ -237,13 +242,31 @@
       g.beginPath(); g.moveTo(padL, Math.round(Y(t)) + .5); g.lineTo(padL + pw, Math.round(Y(t)) + .5); g.stroke();
       g.fillStyle = TXT; g.fillText(MV.fmt(Math.abs(t) < step / 1e3 ? 0 : t, 3), padL - 6, Y(t));
     }
-    var bw = pw / n, zero = Y(0);
-    if (peak && bin > 1) {  // envelope of the largest |w| inside each bin
+    var bw = pw / n, zero = Y(0), dense = exact && n > pw, cols = null;
+    if (dense) {
+      // More channels than pixel columns: per pixel column the min..max of its channels (a vertical line)
+      // plus their mean, so a single spiky channel is never averaged away.
+      var nc = Math.max(1, Math.floor(pw)), c, a0, a1, mn, mx, sm, q;
+      cols = { n: nc, min: new Float32Array(nc), max: new Float32Array(nc), mean: new Float32Array(nc) };
+      for (c = 0; c < nc; c++) {
+        a0 = Math.floor(c * n / nc); a1 = Math.max(a0 + 1, Math.floor((c + 1) * n / nc));
+        mn = Infinity; mx = -Infinity; sm = 0;
+        for (q = a0; q < a1; q++) { var vq = vals[q]; if (vq < mn) mn = vq; if (vq > mx) mx = vq; sm += vq; }
+        cols.min[c] = mn; cols.max[c] = mx; cols.mean[c] = sm / (a1 - a0);
+      }
+      g.fillStyle = "#9fb4d9"; g.strokeStyle = "rgba(159,180,217,.9)"; g.lineWidth = 1;
+      for (c = 0; c < nc; c++) {
+        var x = padL + (c + .5) * pw / nc, y1 = Y(cols.max[c]), y2 = Y(cols.min[c]);
+        g.beginPath(); g.moveTo(x, y1); g.lineTo(x, Math.max(y2, y1 + 1)); g.stroke();
+      }
+      g.fillStyle = "#e6e8eb";
+      for (c = 0; c < nc; c++) g.fillRect(padL + (c + .5) * pw / nc - 1, Y(cols.mean[c]) - 1, 2, 2);
+    } else if (peak && bin > 1) {  // envelope of the largest |w| inside each bin
       g.fillStyle = "rgba(111,143,179,.28)";
       for (i = 0; i < n; i++) g.fillRect(padL + i * bw, Y(Math.max(peak[i], 0)), Math.max(1, bw - (bw > 3 ? 1 : 0)), Y(0) - Y(Math.max(peak[i], 0)));
     }
     g.fillStyle = "#9fb4d9";
-    for (i = 0; i < n; i++) {
+    for (i = 0; !dense && i < n; i++) {
       var y = Y(vals[i]);
       g.fillRect(padL + i * bw, Math.min(y, zero), Math.max(1, bw - (bw > 3 ? 1 : 0)), Math.max(1, Math.abs(y - zero)));
     }
@@ -260,7 +283,7 @@
     }
     g.textAlign = "right"; g.fillText(MV.int(N), padL + pw, padT + ph + 15);
     g.fillStyle = "#c3cad4"; g.textAlign = "left";
-    g.fillText(((d.role && (d.role.cols || d.role.rows)) || "channel") + "  (value per channel" + (bin > 1 ? "; each bar = " + bin + " channels averaged" : "") + ")", padL, H - 6);
+    g.fillText(fit(g, "channel index  (value per channel" + (dense ? "; " + MV.int(n) + " channels, each pixel column shows min to max of its channels, dot = mean" : bin > 1 ? "; each bar = " + bin + " channels averaged" : "") + ")", pw), padL, H - 6);
     g.fillText(d.name ? "" : "", 0, 0);
     // highlight
     var hl = S.hl;
@@ -268,7 +291,7 @@
       var a = padL + r[0] / N * pw, b = Math.max(a + 3, padL + (r[1] + 1) / N * pw);
       g.fillStyle = "rgba(255,209,102,.16)"; g.fillRect(a, padT, b - a, ph); g.strokeStyle = HLC; g.lineWidth = 1.5; g.strokeRect(a, padT, b - a, ph);
     });
-    L = { oned: true, W: W, H: H, padL: padL, padT: padT, pw: pw, ph: ph, n: n, bw: bw, vals: vals, peak: peak, bin: bin, N: N, med: med, Y: Y };
+    L = { oned: true, exact: exact, dense: dense, cols: cols, W: W, H: H, padL: padL, padT: padT, pw: pw, ph: ph, n: n, bw: bw, vals: vals, peak: peak, bin: bin, N: N, med: med, Y: Y };
   }
 
   /* ---- hover -------------------------------------------------------------- */
@@ -289,7 +312,19 @@
     var dpr = window.devicePixelRatio || 1;
     g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, cv.width, cv.height); g.drawImage(base, 0, 0);
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    if (L.oned) {
+    if (L.oned && L.exact) {
+      if (x < L.padL || x > L.padL + L.pw || y < L.padT || y > L.padT + L.ph) { tipEl.hidden = true; return; }
+      var N1 = L.n, pos = (x - L.padL) / L.pw * N1, ch = Math.max(0, Math.min(N1 - 1, Math.floor(pos)));
+      if (L.dense) {   // nearest channel: among the channels under this pixel column, the one closest to the pointer in value
+        var a0 = Math.max(0, Math.floor(pos - N1 / L.pw)), a1 = Math.min(N1 - 1, Math.ceil(pos + N1 / L.pw)), best = Infinity;
+        for (var q = a0; q <= a1; q++) { var dv = Math.abs(L.Y(L.vals[q]) - y); if (dv < best) { best = dv; ch = q; } }
+      }
+      var cx = L.padL + (ch + .5) / N1 * L.pw, cy = L.Y(L.vals[ch]);
+      g.strokeStyle = "rgba(255,255,255,.35)"; g.lineWidth = 1; g.beginPath(); g.moveTo(cx, L.padT); g.lineTo(cx, L.padT + L.ph); g.stroke();
+      g.fillStyle = "#ffd166"; g.beginPath(); g.arc(cx, cy, 3.5, 0, 6.2832); g.fill();
+      html = "<b>channel " + MV.int(ch) + "</b><br>value <b>" + MV.fmt(L.vals[ch], 5) + "</b>" + ratio(L.vals[ch], L.med) +
+        "<br><span class='sub'>median of all channels " + MV.fmt(L.med, 3) + "</span>";
+    } else if (L.oned) {
       var i = Math.floor((x - L.padL) / L.bw);
       if (i < 0 || i >= L.n || y < L.padT || y > L.padT + L.ph) { tipEl.hidden = true; return; }
       g.fillStyle = "rgba(255,255,255,.12)"; g.fillRect(L.padL + i * L.bw, L.padT, Math.max(1, L.bw), L.ph);

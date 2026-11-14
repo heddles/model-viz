@@ -9,7 +9,7 @@ import re
 from urllib.parse import quote
 
 from model_viz.explain import FEATURES, GROUND_RULES, LABEL_DEFS, LABELS, SOURCES
-from model_viz.fingerprint import classify
+from model_viz.fingerprint import classify, layer_of
 from model_viz.guide import EXAMPLES
 
 
@@ -428,7 +428,7 @@ def render_model(model_id: str, rows: list[dict], layer: int | None = None, terr
     e = html.escape
     qid = quote(model_id, safe="")
     if layer is not None:
-        rows = [r for r in rows if classify(str(r.get("name", "")))[0] == layer]
+        rows = [r for r in rows if layer_of(str(r.get("name", ""))) == layer]
     cat = catalog if isinstance(catalog, dict) else build_fallback_catalog(model_id, rows)
     if layer is not None and catalog is not None:
         cat = _filter_catalog(cat, layer)
@@ -468,9 +468,9 @@ def render_model(model_id: str, rows: list[dict], layer: int | None = None, terr
             '<span id="tensor-name" class="tensor-name" title=""></span></div>\n'
             '<div id="picture-body" class="picture-body">\n'
             '<div id="view-heat" class="view"><div class="controls">'
-            '<label>Colour by <select id="color-by"><option value="mean">Average (signed)</option>'
+            '<label id="color-wrap">Colour by <select id="color-by"><option value="mean">Average (signed)</option>'
             '<option value="rms">Size (RMS)</option><option value="maxabs">Peak |w|</option></select></label>'
-            '<label class="check"><input type="checkbox" id="compress"> Compress extremes</label>'
+            '<label class="check" id="compress-wrap"><input type="checkbox" id="compress"> Compress extremes</label>'
             '<canvas id="legend" width="320" height="50" aria-label="Colour bar"></canvas></div>'
             '<div class="stage"><canvas id="heat" aria-label="Heatmap of the selected tensor"></canvas>'
             '<div id="heat-tip" class="tip" hidden></div></div></div>\n'

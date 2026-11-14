@@ -2,7 +2,7 @@
 (function () {
   "use strict";
   var MV = window.MV = window.MV || {};
-  MV.state = { model: {}, tensor: null, data: null, colorBy: "mean", compress: false, tab: "heat", hl: null,
+  MV.state = { model: {}, tensor: null, data: null, colorBy: "rms", compress: false, tab: "heat", hl: null,
                channels: { state: "unknown", progress: 0, data: null }, catalog: null };
   var handlers = {};
   MV.on = function (n, f) { (handlers[n] = handlers[n] || []).push(f); };

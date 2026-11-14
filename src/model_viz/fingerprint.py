@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 from typing import Any
@@ -22,8 +23,13 @@ EPS = 1e-8
 _LAYER_RES = (re.compile(r"(?:^|\.)layers\.(\d{1,6})\."), re.compile(r"^blk\.(\d{1,6})\."))
 
 
+@functools.lru_cache(maxsize=256)
+def _token_re(tokens: tuple[str, ...]) -> "re.Pattern[str]":
+    return re.compile(r"(?:^|[._])(?:" + "|".join(re.escape(t) for t in tokens) + r")(?:[._]|$)")
+
+
 def _has(name: str, *tokens: str) -> bool:
-    return any(re.search(rf"(?:^|[._]){re.escape(t)}(?:[._]|$)", name) for t in tokens)
+    return _token_re(tokens).search(name) is not None
 
 
 def layer_of(name: str) -> int | None:

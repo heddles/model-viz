@@ -47,7 +47,7 @@
     // x2 = x1 ; y2 = y1 cp + z sp ; z2 = -y1 sp + z cp   with x1 = x cy - y sy, y1 = x sy + y cy
     return [[cy, -sy, 0], [sy * cp, cy * cp, sp], [-sy * sp, -cy * sp, cp]];
   }
-  function ppu() { return G ? Math.min(W * .8 / G.ax, H * .85 / Math.max(G.ay * .75 + .35, .6)) * zoom : Math.min(W, H) * .6 * zoom; }
+  function ppu() { return G ? Math.min(W * .8 / G.ax, H * .88 / Math.max(G.ay * Math.abs(Math.cos(pitch)) + 2 * G.zm * Math.abs(Math.sin(pitch)) + .15, .35)) * zoom : Math.min(W, H) * .6 * zoom; }
   function project(R, x, y, z) {
     var u = ppu();
     return [W / 2 + (R[0][0] * x + R[0][1] * y + R[0][2] * z) * u, H / 2 - (R[1][0] * x + R[1][1] * y + R[1][2] * z) * u,
@@ -64,7 +64,7 @@
     status.textContent = "Rows: " + (role0.rows || "output features") + ". Columns: " + (role0.cols || "input features") + ". " + g.rows + " \u00d7 " + g.cols + " blocks.";
     var n = g.rows * g.cols, a = d.rows >= d.cols ? 1 : Math.max(.3, d.rows / d.cols), b = d.cols >= d.rows ? 1 : Math.max(.3, d.cols / d.rows);
     var m = MV.scaleMax(d, "mean");
-    G = { d: d, g: g, n: n, ax: b, ay: a, m: m, vtx: new Float32Array(n * 6), px: new Float32Array(n * 2) };
+    G = { zm: 0, d: d, g: g, n: n, ax: b, ay: a, m: m, vtx: new Float32Array(n * 6), px: new Float32Array(n * 2) };
     fillVertices();
   }
   function fillVertices() {
@@ -77,6 +77,8 @@
       G.vtx[o + 2] = ok ? symlog(v) * k * .9 : 0;
       G.vtx[o + 3] = c[0] / 255; G.vtx[o + 4] = c[1] / 255; G.vtx[o + 5] = c[2] / 255;
     }
+    G.zm = 0;
+    for (i = 0; i < G.n; i++) G.zm = Math.max(G.zm, Math.abs(G.vtx[i * 6 + 2]));
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, G.vtx, gl.DYNAMIC_DRAW);
     var hw = G.ax / 2, hh = G.ay / 2, e = [.45, .5, .56];
@@ -117,7 +119,7 @@
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.vertexAttribPointer(locP, 3, gl.FLOAT, false, 24, 0); gl.vertexAttribPointer(locC, 3, gl.FLOAT, false, 24, 12);
     var dpr = window.devicePixelRatio || 1;
-    gl.uniform1f(locS, Math.max(2, Math.min(14, ppu() * Math.max(G.ax, G.ay) / Math.max(G.g.rows, G.g.cols) * 1.5)) * dpr);
+    gl.uniform1f(locS, Math.max(2, Math.min(14, ppu() * Math.max(G.ax, G.ay) / Math.max(G.g.rows, G.g.cols) * 2.1)) * dpr);
     gl.uniform1f(locR, 1);
     gl.drawArrays(gl.POINTS, 0, G.n);
     // project for picking
@@ -130,11 +132,12 @@
 
   function label(cls, text, x, y) {
     var s = document.createElement("span"); s.className = cls; s.textContent = text;
-    s.style.left = Math.round(x) + "px"; s.style.top = Math.round(y) + "px";
+    s.style.left = Math.round(cls === "ring" ? x : Math.max(34, Math.min(W - 34, x))) + "px"; s.style.top = Math.round(y) + "px";
     labels.appendChild(s); return s;
   }
   function out(R, px, py, pz, dist) {   // label spot pushed away from the plot centre
-    var p = project(R, px, py, pz), c = project(R, 0, 0, 0), dx = p[0] - c[0], dy = p[1] - c[1], l = Math.hypot(dx, dy) || 1;
+    var p = project(R, px, py, pz), c = project(R, 0, 0, 0), dx = p[0] - c[0], dy = p[1] - c[1], l = Math.hypot(dx, dy);
+    if (l < 12) return [p[0], H - 16];   // edge-on: park the label at the bottom, off the data
     return [p[0] + dx / l * dist, p[1] + dy / l * dist];
   }
   function drawLabels(R) {
@@ -143,13 +146,13 @@
     function span(a, b) { var u = project(R, a[0], a[1], 0), v = project(R, b[0], b[1], 0); return Math.hypot(u[0] - v[0], u[1] - v[1]); }
     if (span([-hw, -hh], [hw, -hh]) > 60) {
       p = out(R, 0, -hh, 0, 22); label("axis", "columns \u2192", p[0], p[1]);
-      p = out(R, -hw, -hh, 0, 16); label("", "col 0", p[0], p[1]);
-      p = out(R, hw, -hh, 0, 16); label("", "col " + MV.int(d.cols), p[0], p[1]);
+      p = out(R, -hw, -hh, 0, 30); label("", "col 0", p[0], p[1] - 10);
+      p = out(R, hw, -hh, 0, 30); label("", "col " + MV.int(d.cols), p[0], p[1]);
     }
     if (span([-hw, hh], [-hw, -hh]) > 60) {
       p = out(R, -hw, 0, 0, 26); label("axis", "rows \u2193", p[0], p[1]);
-      p = out(R, -hw, hh, 0, 16); label("", "row 0", p[0], p[1]);
-      p = out(R, -hw, -hh, 0, 16); label("", "row " + MV.int(d.rows), p[0], p[1] + 12);
+      p = out(R, -hw, hh, 0, 30); label("", "row 0", p[0], p[1]);
+      p = out(R, -hw, -hh, 0, 30); label("", "row " + MV.int(d.rows), p[0], p[1] + 12);
     }
     if (!top) {
       var zs = gain() * .9;
@@ -159,7 +162,7 @@
         var q = project(R, -hw, -hh, z);
         var s = label("", t[1], q[0] - 24, q[1]); s.style.fontSize = ".7rem"; s.style.color = "#6b7584";
       });
-      p = project(R, -hw, -hh, .52); label("axis", "height = block average", p[0] + 70, p[1] - 8);
+      p = project(R, -hw, -hh, .52); label("axis", "height = block average", p[0] - 58, p[1] - 12);
     }
     if (hover != null) label("ring", "", G.px[hover * 2], G.px[hover * 2 + 1]);
   }

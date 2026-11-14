@@ -166,3 +166,28 @@ def test_inspect_endpoint(base):
     assert req(base + "/api/models/m/inspect?tensor=")[0] == 400
     assert req(base + "/api/models/m/inspect")[0] == 400
     assert req(base + f"/api/models/zz/inspect?tensor={name}")[0] == 404
+
+
+def test_heavy_tail_needs_real_outlier_and_enough_elements():
+    rng = np.random.default_rng(5)
+    # tight gain vector: high kurtosis from two mild outliers but peak/RMS only about 1.6
+    g = np.ones(5000, dtype=np.float32) + rng.normal(0, 0.001, 5000).astype(np.float32)
+    g[[10, 20]] = 1.6
+    r = inspect_tensor(g.shape, g)
+    assert r["stats"]["kurtosis"] > 10
+    assert not any(p["kind"] == "heavy_tail" for p in r["patterns"])
+    # a real spike on a tiny tensor still is not reported
+    s = rng.normal(0, 1, 1000).astype(np.float32)
+    s[3] = 500
+    assert not any(p["kind"] == "heavy_tail" for p in inspect_tensor(s.shape, s)["patterns"])
+    # a real spike on a big tensor is
+    b = rng.normal(0, 1, 8000).astype(np.float32)
+    b[3] = 500
+    assert any(p["kind"] == "heavy_tail" for p in inspect_tensor(b.shape, b)["patterns"])
+
+
+def test_one_dimensional_ships_exact_signed_values():
+    v = np.linspace(-1, 3, 300, dtype=np.float32)
+    r = inspect_tensor(v.shape, v)
+    assert np.array_equal(f32(r["values"]), v)
+    assert "values" not in inspect_tensor((4, 5), np.ones(20, dtype=np.float32))

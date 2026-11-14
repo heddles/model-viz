@@ -6,13 +6,25 @@ import threading
 
 from model_viz.diskcache import DiskCache
 from model_viz.readers import tensor_headers
+from model_viz.sharded import path_signature
 from model_viz.terrain import counted_tensors, model_terrain
 
 
+_TOTALS: dict = {}  # (resolved path, signature) -> counted tensors; tiny, bounded below
+
+
 def _header_total(path) -> int | None:
-    """Counted tensors from the header alone; None when the header cannot be read."""
+    """Counted tensors from the header alone; None when the header cannot be read.
+    Memoized per file signature: it costs seconds on a model with tens of thousands of tensors."""
     try:
-        return len(counted_tensors(tensor_headers(path, decodable_only=True)))
+        key = (str(path.resolve()), path_signature(path))
+        if key in _TOTALS:
+            return _TOTALS[key]
+        total = len(counted_tensors(tensor_headers(path, decodable_only=True)))
+        if len(_TOTALS) >= 32:
+            _TOTALS.pop(next(iter(_TOTALS)))
+        _TOTALS[key] = total
+        return total
     except (ValueError, OSError):
         return None
 

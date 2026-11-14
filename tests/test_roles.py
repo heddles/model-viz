@@ -184,3 +184,24 @@ def test_glossary():
     for term in ("RMS", "hidden channel", "residual stream", "router", "symlog", "kurtosis"):
         assert term in g
     assert all(isinstance(v, str) and 0 < len(v.split()) <= 30 for v in g.values())
+
+
+def test_norm_patterns_talk_about_channels_and_gains():
+    role = describe_tensor("model.layers.3.input_layernorm.weight", [3072], "BF16", LAGUNA)
+    e = explain_pattern(pat("col_high", "col", [354, 1828], [[354, 355], [1828, 1829]], 1.6, 2), role, LAGUNA)
+    assert e["headline"] == "Channels 354 and 1828 have 1.6x the typical gain"
+    assert "amplified" in e["meaning"] and "outlier dimension" in e["meaning"]
+    assert e["confidence"] == "plausible"
+    text = (e["headline"] + e["meaning"]).lower()
+    assert "row" not in text and "column" not in text and "input feature" not in text
+    one = explain_pattern(pat("col_high", "col", [7], [[7, 8]], 3.0, 1), role, LAGUNA)
+    assert one["headline"] == "Channel 7 has 3.0x the typical gain"
+    low = explain_pattern(pat("col_low", "col", [9], [[9, 10]], 0.1, 1), role, LAGUNA)
+    assert "gain" in low["headline"] and "input feature" not in low["meaning"]
+
+
+def test_one_dimensional_non_norm_uses_channels_too():
+    role = describe_tensor("model.layers.37.mlp.experts.e_score_correction_bias", [256], "F32", LAGUNA)
+    assert role["ndim"] == 1
+    e = explain_pattern(pat("col_high", "col", [3], [[3, 4]], 2.0, 1), role, LAGUNA)
+    assert "Channel 3" in e["headline"] and "input feature" not in e["meaning"]

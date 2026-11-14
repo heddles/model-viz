@@ -250,6 +250,7 @@
   function decode(d) {
     var g = d.grid;
     if (g) { g.meanA = MV.b64f32(g.mean); g.rmsA = MV.b64f32(g.rms); g.maxabsA = MV.b64f32(g.maxabs); }
+    if (typeof d.values === "string") d.valuesA = MV.b64f32(d.values);
     ["row_profile", "col_profile"].forEach(function (k) {
       var p = d[k]; if (p) { p.rmsA = MV.b64f32(p.rms); p.maxabsA = MV.b64f32(p.maxabs); }
     });
@@ -269,6 +270,10 @@
       });
     }).then(function (d) {
       if (t !== ticket) return;
+      // The API sends ranges as [lo, hi) like Python; the viewer works with inclusive ends.
+      (d.patterns || []).forEach(function (p) {
+        if (p.ranges) p.ranges = p.ranges.map(function (r) { return [r[0], Math.max(r[0], r[1] - 1)]; });
+      });
       S.data = decode(d);
       MV.emit("data", S.data);
     }).catch(function (e) {
@@ -297,7 +302,17 @@
   Array.prototype.forEach.call(document.querySelectorAll(".tabs [data-tab]"), function (b) {
     b.addEventListener("click", function () { setTab(b.getAttribute("data-tab")); });
   });
-  $("color-by").addEventListener("change", function () { S.colorBy = this.value; MV.emit("color"); });
+  var COLOR_KEY = "mv.colorBy";
+  try {
+    var saved = window.localStorage.getItem(COLOR_KEY);
+    if (saved === "mean" || saved === "rms" || saved === "maxabs") S.colorBy = saved;
+  } catch (e) { /* storage blocked: keep the default */ }
+  $("color-by").value = S.colorBy;
+  $("color-by").addEventListener("change", function () {
+    S.colorBy = this.value;
+    try { window.localStorage.setItem(COLOR_KEY, S.colorBy); } catch (e) { /* ignore */ }
+    MV.emit("color");
+  });
   $("compress").addEventListener("change", function () { S.compress = this.checked; MV.emit("color"); });
 
   /* ---- keyboard ------------------------------------------------------ */

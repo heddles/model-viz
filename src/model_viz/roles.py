@@ -224,9 +224,11 @@ def describe_tensor(name: str, shape: list[int], dtype: str, config: dict | None
     }
     """
     try:
-        return _describe(str(name), _shape_ints(shape), str(dtype or ""), config)
+        d = _describe(str(name), _shape_ints(shape), str(dtype or ""), config)
     except Exception:  # explanations must never break the viewer
-        return _fallback(str(name), _shape_ints(shape))
+        d = _fallback(str(name), _shape_ints(shape))
+    d["ndim"] = len(_shape_ints(shape))
+    return d
 
 
 def _fallback(name: str, shape: list[int]) -> dict:
@@ -704,6 +706,8 @@ def _explain(pattern: dict, role: dict, config: dict | None) -> dict:
                 "meaning": "No explanation for this pattern is known.", "confidence": NK, "guide": None}
 
     high, dead = kind.endswith("_high"), kind.endswith("_dead")
+    if role.get("component") == "norm" or role.get("ndim") == 1:
+        return _explain_gains(kind, high, dead, ratio, pattern, role)
     sing, plur = _axis_unit(role, axis)
     hidden = sing == "hidden channel"
     spans = _spans(pattern)
@@ -774,6 +778,37 @@ def _explain(pattern: dict, role: dict, config: dict | None) -> dict:
 
     meaning, label, guide = _meaning(kind, axis, part, role, config, hidden, grouped)
     return {"headline": head, "meaning": meaning, "confidence": label, "guide": guide}
+
+
+def _explain_gains(kind: str, high: bool, dead: bool, ratio: float | None, pattern: dict, role: dict) -> dict:
+    """Patterns of a 1-D tensor (norm gains): there are no rows or columns, only channels."""
+    spans = _spans(pattern)
+    n = pattern.get("count") if isinstance(pattern.get("count"), int) else sum(hi - lo for lo, hi in spans)
+    idx = [str(i) for i in (pattern.get("indices") or [])][:3]
+    if not idx:
+        idx = [str(lo) if hi - lo == 1 else f"{lo}-{hi - 1}" for lo, hi in spans[:3]]
+    who = ("Channel " if n == 1 else "Channels ") + _list(idx) if idx else (f"{n} channels" if n != 1 else "One channel")
+    if n > len(idx) > 0:
+        who += f" and {n - len(idx)} more"
+    if dead:
+        state = "a gain of about zero"
+    elif ratio is not None:
+        state = f"{_num(ratio)}x the typical gain"
+    else:
+        state = "a much higher gain than typical" if high else "a much lower gain than typical"
+    head = f"{who} {'has' if n == 1 else 'have'} {state}"
+    if high:
+        meaning = ("These hidden channels are amplified before the next block. A channel that stands out in the gains "
+                   "of many layers is consistent with an outlier dimension (LLM.int8(), Massive Activations, Rogue "
+                   "Dimensions). Those papers measured activations, not gains, and big does not mean important.")
+        return {"headline": head, "meaning": meaning, "confidence": PL, "guide": "ridges"}
+    if dead:
+        return {"headline": head, "meaning": ("These channels are switched off by this norm: whatever they carry is "
+                                              "multiplied by about zero before the next block."),
+                "confidence": PL, "guide": None}
+    return {"headline": head, "meaning": ("These channels are damped before the next block. Why a gain is small is "
+                                          "not known, and other layers may still carry the channel."),
+            "confidence": NK, "guide": None}
 
 
 # ---------------------------------------------------------------- explain_format

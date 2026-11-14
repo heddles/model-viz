@@ -36,18 +36,41 @@
       '<div class="skel" style="height:5em;margin-top:1.4rem"></div><div class="skel" style="width:60%"></div><div class="skel" style="width:70%"></div>';
   }
 
+  function is1d(d) { return (d.shape && d.shape.length === 1) || d.rows === 1; }
+  function pct(x) { return MV.fmt(x * 100, x >= .1 ? 3 : 2) + "%"; }
+
+  // Which rows, columns or channels. Indices come strongest first from the API and stay in that order.
   function where(p, d) {
-    var rs = p.ranges && p.ranges.length ? p.ranges : (p.indices || []).map(function (i) { return [i, i]; });
-    if (!p.axis || !rs.length) return "";
-    var noun = p.axis === "row" ? "row" : "column";
-    var shown = rs.slice(0, 4).map(function (r) { return MV.range(r[0], r[1]); }).join(", ");
-    return noun + (rs.length > 1 || rs[0][0] !== rs[0][1] ? "s " : " ") + shown + (rs.length > 4 ? " and " + (rs.length - 4) + " more" : "");
+    if (!p.axis) return "";
+    var items = [];
+    if (p.indices && p.indices.length) items = p.indices.map(function (i) { return String(i); });
+    else (p.ranges || []).forEach(function (r) { items.push(MV.range(r[0], r[1])); });
+    if (!items.length) return "";
+    var oneD = is1d(d), noun = oneD ? "channel" : (p.axis === "row" ? "row" : "column");
+    var total = typeof p.count === "number" && p.count >= items.length ? p.count : items.length;
+    var shown = items.slice(0, 4), more = total - shown.length;
+    return noun + (total > 1 || shown[0].indexOf("–") >= 0 ? "s " : " ") + shown.join(", ") + (more > 0 ? " and " + MV.int(more) + " more" : "");
+  }
+
+  // One detail line per pattern kind; the ratio means something different for each.
+  function detail(p, d) {
+    var k = p.kind || "", r = typeof p.ratio === "number" && isFinite(p.ratio) ? p.ratio : null, oneD = is1d(d);
+    var typ = oneD ? "the typical gain" : (p.axis === "row" ? "the typical row" : "the typical column");
+    if (/^(row|col)_(high|low)$/.test(k)) return [where(p, d), r != null ? MV.fmt(r, 2) + "x " + typ : ""].filter(Boolean).join(" · ");
+    if (/^(row|col)_dead$/.test(k)) return [where(p, d), oneD ? "gain of about zero" : "all zero"].filter(Boolean).join(" · ");
+    if (k === "discrete_levels") return typeof p.count === "number" ? MV.int(p.count) + " distinct values in a sample" : "";
+    if (k === "heavy_tail") return r != null ? "peak is " + MV.fmt(r, 3) + "x the RMS" : "";
+    if (k === "sparse") return r != null ? pct(r) + " exact zeros" : "";
+    if (k === "row_block_structure") {
+      return (p.group_size ? "groups of " + MV.int(p.group_size) + " rows" : "groups of rows") +
+        (r != null ? "; strongest and weakest differ by " + MV.fmt(r, 2) + "x" : "");
+    }
+    return where(p, d);
   }
 
   function patternCard(p, i, d, gloss) {
     var ex = p.explain || {}, used = {};
-    var loc = where(p, d), ratio = typeof p.ratio === "number" && isFinite(p.ratio) ? "about ×" + MV.fmt(p.ratio, 2) + " the typical level" : "";
-    var meta = [loc, ratio].filter(Boolean).join(" · ");
+    var meta = detail(p, d);
     var guide = typeof ex.guide === "string" && /^[A-Za-z0-9_-]+$/.test(ex.guide) ? ex.guide : "";
     return '<div class="pcard" data-i="' + i + '">' +
       '<div class="hl">' + glossify(ex.headline || p.kind || "Pattern", gloss, used) + "</div>" +
@@ -145,7 +168,7 @@
     var shape = (d.shape || []).join("×") || "scalar";
     var h = '<h2 class="title">' + esc(role.title || d.name) + "</h2>" +
       '<div class="chips" style="margin:0 0 .7rem">' + '<span class="chip">' + esc(d.dtype || "") + '</span><span class="chip">shape ' + esc(shape) + "</span>" +
-      (d.orientation ? '<span class="chip">' + esc(d.orientation) + "</span>" : "") + "</div>";
+      "</div>";
     if (role.what) h += "<p>" + glossify(role.what, gloss, used) + "</p>";
     var how = [];
     if (role.reading) how.push("<p style=\"margin:0 0 .5rem\">" + glossify(role.reading, gloss, used) + "</p>");

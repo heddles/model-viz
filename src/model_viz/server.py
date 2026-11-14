@@ -9,7 +9,7 @@ import math
 import os
 import re
 import threading
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -375,9 +375,13 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
     if path is None:
         return 404, HtmlBody(render_error_page("Unknown model", mid))
     try:
-        rows = [{"name": n, "dtype": d, "shape": list(s)} for n, d, s in tensor_headers(path)]
-    except (ValueError, OSError) as exc:
+        hd = _header_data(handler.server, mid, path)
+    except ApiError as exc:
         return 422, HtmlBody(render_error_page("Cannot read model", f"cannot read model: {exc}"))
+    rows = hd.get("dict_rows")
+    if rows is None:
+        rows = hd["dict_rows"] = [{"name": n, "dtype": d, "shape": list(s)} for n, d, s in hd["rows"]]
+        hd["elems"] = sum(math.prod(s) for _, _, s in hd["rows"])
     bad = _check_layer(handler.path, rows)
     if bad is not None:
         return 400, HtmlBody(render_error_page("Invalid layer", bad))
@@ -388,12 +392,7 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
         try:
             key = (str(path.resolve()), path_signature(path))  # signature taken before reading
             jobs = handler.server.jobs
-            elems = 0
-            for r in rows:
-                n = 1
-                for d in r["shape"]:
-                    n *= d
-                elems += n
+            elems = hd["elems"]
             if elems <= VIEW_SYNC_ELEMENTS or jobs.status(key, path)["state"] == "ready":
                 terrain = jobs.get(key, path)
             else:
@@ -408,7 +407,11 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
                                    "reload this page in a little while for the findings."}
         except (ValueError, OSError):
             terrain = None
-    return 200, HtmlBody(render_model(mid, rows, layer, terrain))
+    try:
+        catalog = _catalog_payload(handler.server, mid, path, None)
+    except (ApiError, ValueError, OSError):
+        catalog = None  # the page falls back to a catalog built from the header rows
+    return 200, HtmlBody(render_model(mid, rows, layer, terrain, catalog))
 
 
 def h_terrain(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -640,7 +643,14 @@ def h_catalog(handler: "Handler", m: re.Match) -> tuple[int, object]:
         if not _DIM_RE.fullmatch(q["layer"][0]) or len(q["layer"][0]) > 9:
             raise ApiError(400, "layer must be a non-negative integer")
         layer = int(q["layer"][0])
-    hd = _header_data(handler.server, mid, path)
+    return 200, _catalog_payload(handler.server, mid, path, layer)
+
+
+def _catalog_payload(server, mid: str, path: Path, layer: int | None = None) -> dict:
+    """The /api/models/{id}/catalog body; also embedded in /view/{id}."""
+    from model_viz import roles
+
+    hd = _header_data(server, mid, path)
     rows, config = hd["rows"], hd["config"]
     if layer is None:
         if hd["catalog"] is None:
@@ -649,7 +659,13 @@ def h_catalog(handler: "Handler", m: re.Match) -> tuple[int, object]:
     else:
         cat = build_catalog(rows, layer)
     fmt = "gguf" if path.suffix == ".gguf" else "safetensors"
-    return 200, {"model": {"id": mid, "format": fmt, "tensor_count": len(rows), "config": config}, **cat}
+    dtypes = Counter(d for _, d, s in rows if len(s) >= 2)
+    fmt_desc = fmt + (", " + ", ".join(d for d, _ in dtypes.most_common(2)) if dtypes else "")
+    describe = roles.describe_model(config, fmt_desc, len(rows))
+    if not describe.get("title"):
+        describe["title"] = mid
+    return {"model": {"id": mid, "format": fmt, "tensor_count": len(rows), "config": config,
+                      "describe": describe}, **cat}
 
 
 _ATTN_QKV = ("q_proj", "k_proj", "v_proj", "attn_q", "attn_k", "attn_v")
@@ -705,6 +721,8 @@ def h_inspect(handler: "Handler", m: re.Match) -> tuple[int, object]:
         out["format"] = roles.explain_format(out["dtype"], None)
         out["patterns"] = [{**p, "explain": roles.explain_pattern(p, role, config)} for p in out["patterns"]]
     out["role"] = role
+    if roles is not None:
+        out["glossary"] = roles.glossary()
     return 200, out
 
 
