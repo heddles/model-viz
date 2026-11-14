@@ -25,8 +25,10 @@ NORM_RATIO = 3.0        # max/min of the per-layer median norm gain
 RUN_PCT = 3.0           # neighbours of an edge layer that lean the same way
 MAX_NOTABLE = 8
 MAX_HEADLINE = 110
-# Gemma-family RMSNorm multiplies by (1 + w): stored norm weights are offsets from 1.
-OFFSET_PREFIX = "gemma"
+# Gemma 1-3 and RecurrentGemma RMSNorm multiply by (1 + w): stored norm weights are offsets
+# from 1 (transformers: weight initialised to zeros, output * (1.0 + weight)). Gemma 3n and
+# Gemma 4 went back to a direct gain (weight initialised to ones, output * weight).
+OFFSET_TYPES = re.compile(r"^(gemma|gemma2|gemma3|recurrent_gemma)(_text)?$")
 _SUB = ("text_config", "llm_config", "language_config")
 
 
@@ -462,7 +464,7 @@ def explain_terrain(terrain: dict, config: dict | None, rows: list[tuple[str, st
     hidden = int(terrain.get("hidden") or 0)
     cfg = _flat_config(raw_config)
     mtype = str((config or {}).get("model_type") or cfg.get("model_type") or "").lower()
-    offset = 1 if mtype.startswith(OFFSET_PREFIX) else 0
+    offset = 1 if OFFSET_TYPES.match(mtype) else 0
     m = float(np.median(h))
     summary = terrain.get("summary") or {}
     by_layer_t = _layer_tensors(rows or [], hidden)

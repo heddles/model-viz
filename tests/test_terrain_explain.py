@@ -82,11 +82,15 @@ def test_norm_trend_and_gain():
     assert not any(x["kind"] == "flat" for x in out["notable"])
 
 
-def test_gemma_offset():
+@pytest.mark.parametrize("mtype,offset", [("gemma", 1), ("gemma2", 1), ("gemma3", 1), ("gemma3_text", 1),
+                                          ("recurrent_gemma", 1), ("gemma3n", 0), ("gemma4", 0),
+                                          ("gemma4_text", 0), ("llama", 0)])
+def test_gemma_offset(mtype, offset):
+    """Gemma 1-3 store norm weights as offsets from 1; Gemma 3n and 4 store the gain itself."""
     t = terrain([-1.8] * 4, norms=[[float(np.log10(0.5))] * BINS] * 4)
-    out = explain_terrain(t, {"model_type": "gemma4"}, [], {"text_config": {"model_type": "gemma4_text"}})
-    assert out["norm_offset"] == 1
-    assert out["layers"][0]["norm_gain"] == pytest.approx(1.5)
+    out = explain_terrain(t, {"model_type": mtype}, [], None)
+    assert out["norm_offset"] == offset
+    assert out["layers"][0]["norm_gain"] == pytest.approx(1.5 if offset else 0.5)
 
 
 def test_flat():
