@@ -20,6 +20,7 @@ from model_viz.render import SIZE, render_png
 from model_viz.fingerprint import classify, model_distances, model_fingerprint
 from model_viz.diskcache import DiskCache, default_cache_dir, finite
 from model_viz.jobs import TerrainJobs
+from model_viz.channels import ChannelJobs
 from model_viz.terrain import cell_detail, model_terrain, terrain_diff
 from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, ids_for_paths, mantel_rows, read_benchmarks
@@ -465,6 +466,40 @@ def h_terrain_status(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, handler.server.jobs.status(key, path)
 
 
+def _channels_key(handler: "Handler", m: re.Match) -> tuple[Path, tuple]:
+    path = resolve_or_404(handler.server.models_dir, unquote(m.group(1)))
+    try:
+        return path, (str(path.resolve()), path_signature(path))
+    except (ValueError, OSError) as exc:
+        raise ApiError(422, f"cannot read model: {exc}") from exc
+
+
+def h_channels(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    path, key = _channels_key(handler, m)
+    jobs = handler.server.channel_jobs
+    try:
+        elems = 0
+        for _, _, s in tensor_headers(path):
+            n = 1
+            for d in s:
+                n *= d
+            elems += n
+        res = jobs.get(key, path, sync=elems <= VIEW_SYNC_ELEMENTS)
+    except (ValueError, OSError) as exc:
+        raise ApiError(422, f"cannot read model: {exc}") from exc
+    if res is None:
+        st = jobs.status(key)
+        if st["state"] == "error":
+            raise ApiError(500, f"channel scan failed: {st.get('error')}")
+        return 202, {"state": "computing", "progress": st["progress"]}
+    return 200, res
+
+
+def h_channels_status(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    _, key = _channels_key(handler, m)
+    return 200, handler.server.channel_jobs.status(key)
+
+
 def _fingerprint(server, path: Path) -> dict:
     key = (str(path.resolve()), path_signature(path))
     fp = server.fp_cache.get(key)
@@ -613,6 +648,8 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/terrain$"), h_terrain),
     ("GET", re.compile(r"^/api/models/([^/]+)/terrain/status$"), h_terrain_status),
     ("GET", re.compile(r"^/api/models/([^/]+)/terrain/cell$"), h_terrain_cell),
+    ("GET", re.compile(r"^/api/models/([^/]+)/channels$"), h_channels),
+    ("GET", re.compile(r"^/api/models/([^/]+)/channels/status$"), h_channels_status),
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
@@ -708,6 +745,7 @@ def make_server(models_dir: Path, port: int = 0, cache_dir: Path | None = None) 
     srv.heavy = threading.BoundedSemaphore(2)  # at most two heavy jobs at once
     srv.jobs = TerrainJobs(srv.disk, srv.terrain_cache, srv.heavy,
                         compute=lambda path, progress=None: model_terrain(path, progress=progress))
+    srv.channel_jobs = ChannelJobs(srv.disk, srv.heavy)
     srv.render_cache = RenderCache()
     return srv
 
