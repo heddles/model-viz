@@ -123,27 +123,51 @@ def _read_error(mid: str, path: Path, exc: Exception) -> "ApiError":
     return ApiError(422, str(err) if err else f"cannot read model: {exc}")
 
 
-def model_entries(models_dir: Path) -> list[dict]:
-    """One /api/models entry per listed file (id, format, tensor_count or error)."""
-    return [_entry(mid, p) for mid, p in assign_ids(models_dir).items()]
+def _tensor_error_count(server, path: Path) -> int:
+    try:
+        rows = _load_rows(server, path)
+    except (ApiError, ValueError, OSError):
+        return 0
+    return sum(1 for r in rows if r.get("error"))
 
 
-def view_entries(models_dir: Path) -> list[dict]:
+def _full_entry(server, mid: str, p: Path) -> dict:
+    """Header entry plus tensor_error_count (readable models only)."""
+    e = _entry(mid, p)
+    if "error" not in e:
+        e["tensor_error_count"] = _tensor_error_count(server, p)
+    return e
+
+
+def model_entries(server) -> list[dict]:
+    """One /api/models entry per listed file (id, format, tensor_count/error, tensor_error_count)."""
+    return [_full_entry(server, mid, p) for mid, p in assign_ids(server.models_dir).items()]
+
+
+def view_entries(server) -> list[dict]:
     """One entry per listed file for /view, keyed by assign_ids ids so links resolve."""
-    return [{"id": e["id"], **({"error": e["error"]} if "error" in e else {})} for e in model_entries(models_dir)]
+    out = []
+    for e in model_entries(server):
+        v = {"id": e["id"]}
+        if "error" in e:
+            v["error"] = e["error"]
+        elif e.get("tensor_error_count"):
+            v["tensor_error_count"] = e["tensor_error_count"]
+        out.append(v)
+    return out
 
 
 def h_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
     mid = unquote(m.group(1))
     path = resolve_or_404(handler.server.models_dir, mid)
-    e = _entry(mid, path)
+    e = _full_entry(handler.server, mid, path)
     if "error" in e:
         raise ApiError(422, e["error"])
     return 200, e
 
 
 def h_models(handler: "Handler", m: re.Match) -> tuple[int, object]:
-    return 200, model_entries(handler.server.models_dir)
+    return 200, model_entries(handler.server)
 
 
 STATS_CACHE_SIZE = 8
@@ -300,7 +324,7 @@ def h_root(handler: "Handler", m: re.Match) -> tuple[int, object]:
 
 
 def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
-    return 200, HtmlBody(render_index(view_entries(handler.server.models_dir)))
+    return 200, HtmlBody(render_index(view_entries(handler.server)))
 
 
 def h_guide(handler: "Handler", m: re.Match) -> tuple[int, object]:
