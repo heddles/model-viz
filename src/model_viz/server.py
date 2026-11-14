@@ -21,6 +21,7 @@ from model_viz.fingerprint import classify, model_distances, model_fingerprint
 from model_viz.diskcache import DiskCache, default_cache_dir, finite
 from model_viz.jobs import TerrainJobs
 from model_viz.channels import ChannelJobs
+from model_viz.terrain_explain import explain_terrain, load_raw_config
 from model_viz.terrain import cell_detail, model_terrain, terrain_diff
 from model_viz.shape import model_shape, tensor_entry, tensor_points
 from model_viz.analysis import correlations, ids_for_paths, mantel_rows, read_benchmarks
@@ -427,6 +428,29 @@ def _terrain(server, path: Path) -> dict:
         raise ApiError(422, f"cannot read model: {exc}") from exc
 
 
+def h_terrain_explain(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    mid = unquote(m.group(1))
+    path = resolve_or_404(handler.server.models_dir, mid)
+    srv = handler.server
+    try:
+        key = (str(path.resolve()), path_signature(path))
+    except (ValueError, OSError) as exc:
+        raise ApiError(422, f"cannot read model: {exc}") from exc
+    hd = _header_data(srv, mid, path)
+    if "explain" not in hd:
+        elems = sum(math.prod(s) for _, _, s in hd["rows"])
+        if elems > VIEW_SYNC_ELEMENTS and srv.jobs.status(key, path)["state"] != "ready":
+            def warm() -> None:
+                try:
+                    srv.jobs.get(key, path)
+                except Exception:  # noqa: BLE001 - background warm-up only
+                    pass
+            threading.Thread(target=warm, daemon=True).start()
+            return 202, {"state": "computing"}
+        hd["explain"] = explain_terrain(_terrain(srv, path), hd["config"], hd["rows"], load_raw_config(path))
+    return 200, hd["explain"]
+
+
 def h_terrain_diff(handler: "Handler", m: re.Match) -> tuple[int, object]:
     q = parse_qs(urlsplit(handler.path).query)
     ids = []
@@ -730,7 +754,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 _JS = b"application/javascript; charset=utf-8"
 _CSS = b"text/css; charset=utf-8"
 STATIC_FILES = {"viewer.js": _JS, "terrain.js": _JS, "model.js": _JS, "common.js": _JS, "heatmap.js": _JS,
-                "panel.js": _JS, "explorer.js": _JS, "index.js": _JS, "app.css": _CSS}
+                "panel.js": _JS, "explorer.js": _JS, "index.js": _JS, "overview.js": _JS, "app.css": _CSS}
 
 
 def h_static(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -759,6 +783,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/fingerprint$"), h_fingerprint),
     ("GET", re.compile(r"^/api/models/([^/]+)/terrain$"), h_terrain),
     ("GET", re.compile(r"^/api/models/([^/]+)/terrain/status$"), h_terrain_status),
+    ("GET", re.compile(r"^/api/models/([^/]+)/terrain/explain$"), h_terrain_explain),
     ("GET", re.compile(r"^/api/models/([^/]+)/terrain/cell$"), h_terrain_cell),
     ("GET", re.compile(r"^/api/models/([^/]+)/channels$"), h_channels),
     ("GET", re.compile(r"^/api/models/([^/]+)/channels/status$"), h_channels_status),
@@ -769,7 +794,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
     ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
     ("GET", re.compile(r"^/api/analysis/terrain-diff$"), h_terrain_diff),
-    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js|common\.js|heatmap\.js|panel\.js|explorer\.js|index\.js|app\.css)$"), h_static),
+    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js|common\.js|heatmap\.js|panel\.js|explorer\.js|index\.js|overview\.js|app\.css)$"), h_static),
 ]
 
 
