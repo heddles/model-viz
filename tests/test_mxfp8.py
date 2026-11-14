@@ -255,3 +255,47 @@ def test_plain_fp8_and_standalone_u8_unchanged(tmp_path):
     ents = {e["name"]: e for e in read_safetensors(p)}
     assert "error" not in ents["a.weight"]
     assert "unsupported dtype 'U8'" in ents["b.other"]["error"]
+
+
+@pytest.mark.parametrize("suf", ["_scale", ".scale"])
+def test_nonstandard_scale_mismatch(tmp_path, suf):
+    p = tmp_path / "n.safetensors"
+    write(p, [("model.layers.0.w", "F8_E4M3", (4, 64), bytes([0x38]) * 256),
+              ("model.layers.0.w" + suf, "U8", (3, 5), bytes([127]) * 15)])
+    ents = list(read_safetensors(p))
+    assert len(ents) == 1 and ents[0]["name"] == "model.layers.0.w"
+    assert "scale shape mismatch" in ents[0]["error"] and "[4, 2]" in ents[0]["error"]
+    assert "model.layers.0.w" + suf in ents[0]["error"]
+    assert "unsupported dtype" not in ents[0]["error"]
+    assert [h[0] for h in tensor_headers(p)] == ["model.layers.0.w"]
+
+
+@pytest.mark.parametrize("suf", ["_scale", ".scale"])
+def test_nonstandard_scale_valid_pair(tmp_path, suf):
+    c = bytes(np.random.default_rng(1).integers(0, 0x70, 256, dtype=np.uint8))
+    s = bytes([120, 127, 130, 140, 100, 127, 135, 118])
+    p = tmp_path / "v.safetensors"
+    write(p, [("w", "F8_E4M3", (4, 64), c), ("w" + suf, "U8", (4, 2), s)])
+    ents = list(read_safetensors(p))
+    assert [(e["name"], e["dtype"]) for e in ents] == [("w", "MXFP8")]
+    shape, v = read_tensor(p, "w")
+    assert shape == (4, 64)
+    np.testing.assert_allclose(flat(v), np.array(ref(c, s, 4, 64)), rtol=1e-6)
+
+
+def test_scale_suffix_priority(tmp_path):
+    p = tmp_path / "p.safetensors"
+    write(p, [("w", "F8_E4M3", (4, 64), bytes([0x38]) * 256),
+              ("w_scale", "U8", (4, 2), bytes([127]) * 8),
+              ("w.scale", "U8", (3, 5), bytes([127]) * 15)])
+    names = {e["name"]: e for e in read_safetensors(p)}
+    assert names["w"]["dtype"] == "MXFP8"
+
+
+def test_weight_scale_keeps_priority(tmp_path):
+    p = tmp_path / "q.safetensors"
+    write(p, [("a.weight", "F8_E4M3", (4, 64), bytes([0x38]) * 256),
+              ("a.weight_scale", "U8", (4, 2), bytes([127]) * 8),
+              ("a.weight.scale", "U8", (3, 5), bytes([127]) * 15)])
+    names = {e["name"]: e for e in read_safetensors(p)}
+    assert names["a.weight"]["dtype"] == "MXFP8"
