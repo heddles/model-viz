@@ -340,12 +340,15 @@ def _group(rows: list[tuple[str, str, tuple[int, ...]]]) -> list[_Item]:
         )
         dropped.update(grouped[name].parts[1:])
     for name, dtype, shape in rows:
-        if dtype != "F8_E4M3" or not name.endswith(".weight") or name in grouped:
+        if dtype != "F8_E4M3" or name in grouped:
             continue
-        sname = f"{name[: -len('.weight')]}.weight_scale"
-        sc = by.get(sname)
-        if len(shape) != 2 or sc is None or sc[0] != "U8":
+        cands = [f"{name}_scale", f"{name}.scale"]
+        if name.endswith(".weight"):
+            cands.insert(0, f"{name[: -len('.weight')]}.weight_scale")
+        sname = next((c for c in cands if c in by and by[c][0] == "U8"), None)
+        if len(shape) != 2 or sname is None:
             continue
+        sc = by[sname]
         if shape[1] % 32 == 0 and sc[1] == (shape[0], shape[1] // 32):
             grouped[name] = _Item(name, "MXFP8", shape, (name, sname))
         else:
@@ -409,6 +412,7 @@ def _mapped_any(path, only: str | None = None, undecodable: bool = False):
             m = only[: -len(".weight")]
             names |= {f"{m}.weight_packed", f"{m}.weight_scale", f"{m}.weight_global_scale",
                       f"{m}.weight_scale_2"}
+        names |= {f"{only}_scale", f"{only}.scale"}
         wanted = frozenset(names)
     ents = _all_entries(path, wanted)
     by = {e.name: e for e in ents}
