@@ -69,7 +69,7 @@ def test_view_is_header_only(env, monkeypatch):
     body = body.decode()
     assert st == 200 and "<img src=" not in body
     assert "model.embed_tokens.weight" in body and "render.png" in body
-    assert "<details" not in body  # no per-tensor sections on the model page; the explorer loads lazily
+    assert '<details class="layer-group"' not in body  # no per-tensor sections on the model page; the explorer loads lazily
 
 
 def test_status_never_starts_work(env, monkeypatch):

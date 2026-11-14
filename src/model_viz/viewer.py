@@ -36,13 +36,17 @@ def _head(title: str, current: str = "", bar: str = "") -> str:
     )
 
 
-def _terrain_canvas(model_id: str, canvas_id: str, label: str, group: str = "") -> str:
+def _terrain_canvas(model_id: str, canvas_id: str, label: str, group: str = "", theme: str = "", defer: bool = False) -> str:
     e = html.escape
     url = "/api/models/" + quote(model_id, safe="") + "/terrain"
     status_url = url + "/status"
     grp = f' data-group="{e(group, quote=True)}"' if group else ""
+    if theme:
+        grp += f' data-theme="{e(theme, quote=True)}"'
+    if defer:
+        grp += " data-defer"
     return (
-        f'<figure class="terrain-fig"><canvas class="terrain-gl" id="{e(canvas_id, quote=True)}" width="720" height="480" '
+        f'<figure class="terrain-fig{" dark" if theme == "dark" else ""}"><canvas class="terrain-gl" id="{e(canvas_id, quote=True)}" width="720" height="480" '
         f'data-terrain-url="{e(url, quote=True)}" data-status-url="{e(status_url, quote=True)}" data-model="{e(model_id, quote=True)}"{grp} '
         f'aria-label="{e("Terrain of " + label, quote=True)}"></canvas>\n'
         f'<figcaption>{e(label)} <span class="terrain-status" role="status">Loading terrain...</span></figcaption></figure>'
@@ -496,21 +500,63 @@ def render_model(model_id: str, rows: list[dict], layer: int | None = None, terr
         )
         if layer is not None:
             parts.append(_gallery(model_id, rows))
-    parts.append(
-        '<section class="card overview" id="overview">\n<h2>Whole-model overview</h2>\n'
-        '<p class="muted">Every layer (rows) by hidden channel (columns); height is the log10 RMS. '
-        "Click the terrain to open a layer.</p>\n"
-        + _terrain_canvas(model_id, "terrain", model_id)
-        + "\n<noscript>Enable JavaScript for the terrain; the rest of the page still works.</noscript>\n"
-        '<script src="/static/terrain.js" defer></script>\n'
-        + (render_findings(terrain, model_id) if rows else "") + "\n</section>"
-    )
-
-    if rows:
-        parts.append("".join(f'<script src="/static/{n}" defer></script>\n'
-                             for n in ("common.js", "viewer.js", "heatmap.js", "panel.js", "explorer.js")))
+    parts.append(_overview(model_id, render_findings(terrain, model_id) if rows else ""))
+    scripts = ["common.js"] + (["viewer.js", "heatmap.js", "panel.js", "explorer.js"] if rows else []) + ["terrain.js", "overview.js"]
+    parts.append("".join(f'<script src="/static/{n}" defer></script>\n' for n in scripts))
     return (_head(f"{model_id} - model-viz", "", bar) + '<main class="page wide">\n' + "\n".join(parts)
             + "\n</main>\n</body>\n</html>\n")
+
+
+def _overview(model_id: str, findings_html: str) -> str:
+    """The whole-model overview: aligned 2-D charts, a map / 3D tab and an explanation panel (filled by overview.js)."""
+    e = html.escape
+    qid = quote(model_id, safe="")
+    base = f"/api/models/{qid}/terrain"
+    loading = '<p class="muted small ov-status" role="status">Loading\u2026</p>'
+    attrs = (f'data-model="{e(model_id, quote=True)}" data-terrain-url="{e(base, quote=True)}" '
+             f'data-status-url="{e(base + "/status", quote=True)}" data-explain-url="{e(base + "/explain", quote=True)}" '
+             f'data-cell-url="{e(base + "/cell", quote=True)}" data-layer-url="{e("/view/" + qid + "?layer=", quote=True)}"')
+
+    def chart(cid: str, title: str, sub: str, extra: str = "") -> str:
+        return (f'<section class="ov-chart" id="{cid}" aria-label="{e(title, quote=True)}"><h3>{e(title)}</h3>'
+                f'<p class="muted small ov-sub">{sub}</p><div class="ov-body" data-ov="{cid}">{loading}</div>{extra}</section>\n')
+
+    gl_legend = (
+        '<p class="muted small ov-legend">Surface = weight level (log10 RMS) per layer and channel bin. '
+        "Purple band = norm gains, a different quantity (gains, not weights) on the same height axis; "
+        "the gap between them is not part of the model.</p>")
+    return (
+        f'<section class="card overview" id="overview" {attrs}>\n<h2>Whole-model overview</h2>\n'
+        '<p class="muted">How strong the weights are in every layer, how that compares with the rest of the model, '
+        "and which layers are built differently. Click a layer anywhere to open it.</p>\n"
+        '<div class="ov-grid">\n<div class="ov-main">\n'
+        + chart("ov-profile", "Layer profile",
+                "Weight level of each layer as a % difference from the model's median RMS. The line is the layer's median; "
+                "the shaded band is the middle 80% of its channel bins (p10 to p90).")
+        + chart("ov-strip", "Layer types", "How each layer is built. Same layer positions as the profile above.")
+        + chart("ov-norms", "Norm gains",
+                "Norm gain: how strongly each block scales its normalized input. Median effective gain per layer; "
+                "a different quantity from the weights, so it has its own chart.")
+        + '<section class="ov-chart" id="ov-map" aria-label="Layer by channel map">'
+        '<div class="tabs" role="tablist"><button type="button" role="tab" id="ov-tab-map" aria-selected="true" data-ovtab="map">Layer \u00d7 channel map</button>'
+        '<button type="button" role="tab" id="ov-tab-3d" aria-selected="false" data-ovtab="3d">3D terrain</button></div>\n'
+        '<div id="ov-view-map" class="ov-view"><p class="muted small ov-sub">Rows are layers, columns are channel bins (real channel indices). '
+        "Colour is the weight level as a % difference from the model median.</p>"
+        '<div class="controls"><label class="check"><input type="checkbox" id="ov-compress"> Compress extremes</label>'
+        '<canvas id="ov-legend" width="320" height="50" aria-label="Colour bar"></canvas></div>'
+        '<div class="ov-body ov-mapbody" data-ov="map">' + loading + '</div></div>\n'
+        '<div id="ov-view-3d" class="ov-view" hidden><div class="controls">'
+        '<label>Vertical exaggeration <select id="ov-ymul"><option value="0.5">\u00d70.5</option><option value="1" selected>\u00d71</option>'
+        '<option value="2">\u00d72</option><option value="4">\u00d74</option><option value="8">\u00d78</option></select></label>'
+        '<span class="muted small">Drag to rotate, scroll to zoom, click to open a layer.</span></div>\n'
+        + _terrain_canvas(model_id, "terrain", model_id, theme="dark", defer=True)
+        + "\n" + gl_legend + "</div>\n</section>\n"
+        '<noscript><p>Enable JavaScript for the overview charts.</p></noscript>\n</div>\n'
+        '<aside class="pane panel ov-panel" id="ov-panel" aria-label="What you are looking at">'
+        '<div id="ov-panel-body"><div class="skel" style="width:70%"></div><div class="skel" style="width:90%"></div>'
+        '<div class="skel" style="width:80%"></div></div>\n'
+        '<details class="raw-findings"><summary>Raw findings</summary>\n' + findings_html + "\n</details></aside>\n</div>\n</section>"
+    )
 
 
 _CAPTIONS = {

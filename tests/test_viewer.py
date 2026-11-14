@@ -278,7 +278,7 @@ def test_index_compare_link(tmp_path):
 def test_header_only_markup_and_lazy_groups(base):  # noqa: F811
     st, body, _ = get(base + "/view/good")
     assert st == 200
-    assert "<img src=" not in body and "<details" not in body and 'data-stat="mean"' not in body
+    assert "<img src=" not in body and '<details class="layer-group"' not in body and 'data-stat="mean"' not in body
     assert 'data-status-url="/api/models/good/terrain/status"' in body
 
 

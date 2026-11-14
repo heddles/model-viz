@@ -144,10 +144,12 @@
       var f = 1 / Math.tan(0.4), ar = canvas.width / canvas.height, nr = 0.1, fr = 20;
       var pr = [f / ar, 0, 0, 0, 0, f, 0, 0, 0, 0, (fr + nr) / (nr - fr), -1, 0, 0, 2 * fr * nr / (nr - fr), 0];
       gl.viewport(0, 0, canvas.width, canvas.height);
-      gl.clearColor(1, 1, 1, 1);
+      var bg = canvas.getAttribute("data-theme") === "dark" ? [0.086, 0.106, 0.133] : [1, 1, 1];
+      gl.clearColor(bg[0], bg[1], bg[2], 1);
       gl.enable(gl.DEPTH_TEST);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      S.mvp = mul(pr, mul(tr, rot));
+      var ym = S.ymul || 1;
+      S.mvp = mul(pr, mul(tr, mul(rot, [1, 0, 0, 0, 0, ym, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])));
       gl.uniformMatrix4fv(uM, false, new Float32Array(S.mvp));
       gl.uniform3f(uL, 0.3, 0.8, 0.5);
       gl.uniform2f(uY, S.yr[0], S.yr[1]);
@@ -267,7 +269,16 @@
     var g = c.getAttribute("data-group");
     if (g) (groups[g] = groups[g] || []).push(c);
   });
-  var solo = canvases.filter(function (c) { return !c.getAttribute("data-group"); });
+  var solo = canvases.filter(function (c) { return !c.getAttribute("data-group") && !c.hasAttribute("data-defer"); });
+  // data-defer canvases (hidden tabs) load when the page asks, via an "mv-terrain-start" event.
+  canvases.filter(function (c) { return c.hasAttribute("data-defer"); }).forEach(function (c) {
+    c.addEventListener("mv-terrain-start", function () {
+      if (c.mvStarted) return;
+      c.mvStarted = true;
+      load(c).then(function (it) { if (it) show(it, it.med, range([it], it.med)); });
+    });
+    if (c.mvWanted) c.dispatchEvent(new Event("mv-terrain-start"));
+  });
 
   // Hover: top tensor and role of the cell under the cursor, from <terrain url>/cell
   // (i.e. /api/models/<id>/terrain/cell). Debounced and cached per cell; click opens /view/<id>?layer=<n>.
@@ -311,6 +322,8 @@
   function show(item, base, yr) {
     var S = Scene(item.c, item.say);
     if (!S) return;
+    item.c.mvScene = S;
+    item.c.dispatchEvent(new Event("mv-terrain-ready"));
     S.setMesh(item.d.layers.length, item.d.bins, item.d.heights, base, yr);
     if (item.norms) S.setNorms(item.d.layers.length, item.d.bins, item.norms, base);
     var m = "Median RMS: " + fmt(Math.pow(10, item.med));

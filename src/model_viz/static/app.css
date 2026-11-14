@@ -169,3 +169,34 @@ details.layer-group > summary { cursor: pointer; font-weight: 600; margin: .5rem
   .topnav { margin-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) { .skel { animation: none; } }
+
+/* whole-model overview */
+.ov-grid { display: grid; grid-template-columns: minmax(0, 1fr) 410px; gap: 14px; align-items: start; margin-top: .8rem; }
+.ov-main { min-width: 0; }
+.ov-chart { border-top: 1px solid var(--line); padding: .8rem 0 .4rem; }
+.ov-chart:first-child { border-top: 0; padding-top: 0; }
+.ov-chart[hidden] { display: none; }
+.ov-chart > h3 { font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 0 .15rem; }
+.ov-sub { margin: 0 0 .4rem; max-width: 60rem; }
+.ov-body { position: relative; min-height: 2.2rem; }
+.ov-body svg { display: block; max-width: 100%; height: auto; font-family: system-ui, sans-serif; }
+.ov-hline { position: absolute; top: 0; bottom: 0; background: rgba(230, 232, 235, .07); pointer-events: none; border-left: 1px solid rgba(230, 232, 235, .25); border-right: 1px solid rgba(230, 232, 235, .25); }
+.ov-hline[hidden], .ov-cellhl[hidden] { display: none; }
+.ov-body svg { cursor: pointer; }
+a.ov-tick text { cursor: pointer; } a.ov-tick:hover text { fill: var(--text); text-decoration: underline; }
+.ov-legend-row { display: flex; flex-wrap: wrap; gap: .3rem 1.4rem; margin-top: .4rem; font-size: .84rem; }
+.ov-sw { display: inline-flex; align-items: center; gap: .3rem; margin-right: .5rem; }
+.ov-sw i { display: inline-block; width: .8rem; height: .8rem; border-radius: 3px; }
+.ov-mapbody canvas { display: block; cursor: pointer; }
+.ov-cellhl { position: absolute; pointer-events: none; border: 2px solid #fff; box-shadow: 0 0 0 1px #000; }
+#ov-legend { display: block; height: 50px; width: 320px; max-width: 100%; margin-left: auto; }
+.ov-chart .tabs { padding: 0; margin-bottom: .6rem; }
+.ov-view[hidden] { display: none; }
+.ov-legend { max-width: 50rem; }
+.ov-panel { position: sticky; top: 68px; max-height: calc(100vh - 84px); }
+.terrain-fig.dark { background: var(--panel); border: 1px solid var(--line); color: var(--muted); display: block; }
+.terrain-fig.dark figcaption { color: var(--muted); }
+canvas.terrain-gl[data-theme=dark] { background: var(--panel); }
+details.raw-findings { margin-top: 1.4rem; border-top: 1px solid var(--line); padding-top: .8rem; }
+details.raw-findings > summary { cursor: pointer; color: var(--muted); font-size: .85rem; text-transform: uppercase; letter-spacing: .08em; }
+@media (max-width: 1100px) { .ov-grid { grid-template-columns: 1fr; } .ov-panel { position: static; max-height: none; } }
