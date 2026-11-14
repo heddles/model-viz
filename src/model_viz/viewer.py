@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import html
+import json
 import math
+import re
 from urllib.parse import quote
 
 from model_viz.explain import FEATURES, GROUND_RULES, LABEL_DEFS, LABELS, SOURCES
@@ -11,34 +13,26 @@ from model_viz.fingerprint import classify
 from model_viz.guide import EXAMPLES
 
 
-_CSS = (
-    "body{font:16px/1.5 system-ui,sans-serif;max-width:60rem;margin:2rem auto;padding:0 1rem;color:#222;background:#fafafa}"
-    "a{color:#0645ad}ul{padding-left:1.5rem}li{margin:.25rem 0}.unreadable{color:#a00}"
-    "section.tensor{border:1px solid #ccc;border-radius:6px;background:#fff;padding:1rem;margin:1rem 0}"
-    "section.tensor h2{font:600 1.1rem monospace;margin:0 0 .5rem;word-break:break-all}"
-    "table{border-collapse:collapse;font-size:.9rem}"
-    "th,td{border:1px solid #ddd;padding:.2rem .5rem;text-align:right}"
-    "td:first-child,th:first-child{text-align:left}"
-    "section.tensor img{display:block;margin-top:.75rem;width:384px;max-width:100%;height:auto;"
-    "image-rendering:crisp-edges;image-rendering:pixelated}"
-    "details.layer-group{margin:1rem 0}details.layer-group>summary{cursor:pointer;font-weight:600}"
-    "canvas.terrain-gl{display:block;max-width:100%;background:#fff;border:1px solid #ddd;border-radius:6px;touch-action:none;cursor:grab}"
-    "nav{margin-bottom:1rem}"
-    ".confidence{font-size:.8rem;border:1px solid #888;border-radius:4px;padding:0 .3rem}"
-    ".confidence[data-label='well established']{background:#dff0d8}"
-    ".confidence[data-label='plausible']{background:#fcf8e3}"
-    ".confidence[data-label='not known']{background:#eee}"
-    ".compare{display:flex;gap:1rem;flex-wrap:wrap}"
-    "canvas#gl{display:block;max-width:100%;background:#10131a;border-radius:6px;touch-action:none;cursor:grab}"
-)
+_INLINE = "html{background:#0f1218;color:#e6e8eb}"
 
 
-def _head(title: str) -> str:
+def _nav(current: str = "") -> str:
+    def a(href: str, text: str, key: str) -> str:
+        cur = ' aria-current="page"' if key == current else ""
+        return f'<a href="{href}"{cur}>{text}</a>'
+    return ('<nav class="topnav" aria-label="Main">' + a("/view", "Models", "models")
+            + a("/guide", "Guide", "guide") + a("/view#compare", "Compare", "compare") + "</nav>")
+
+
+def _head(title: str, current: str = "", bar: str = "") -> str:
     return (
         "<!DOCTYPE html>\n"
         '<html lang="en">\n<head>\n<meta charset="utf-8">\n'
-        f"<title>{html.escape(title)}</title>\n<style>{_CSS}</style>\n</head>\n<body>\n"
-        '<nav><a href="/guide">Guide</a></nav>\n'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
+        f"<title>{html.escape(title)}</title>\n"
+        f"<style>{_INLINE}</style>\n"
+        '<link rel="stylesheet" href="/static/app.css">\n</head>\n<body>\n'
+        + (bar or f'<header class="topbar"><a class="brand" href="/view">model-viz</a>{_nav(current)}</header>\n')
     )
 
 
@@ -48,7 +42,7 @@ def _terrain_canvas(model_id: str, canvas_id: str, label: str, group: str = "") 
     status_url = url + "/status"
     grp = f' data-group="{e(group, quote=True)}"' if group else ""
     return (
-        f'<figure><canvas class="terrain-gl" id="{e(canvas_id, quote=True)}" width="720" height="480" '
+        f'<figure class="terrain-fig"><canvas class="terrain-gl" id="{e(canvas_id, quote=True)}" width="720" height="480" '
         f'data-terrain-url="{e(url, quote=True)}" data-status-url="{e(status_url, quote=True)}" data-model="{e(model_id, quote=True)}"{grp} '
         f'aria-label="{e("Terrain of " + label, quote=True)}"></canvas>\n'
         f'<figcaption>{e(label)} <span class="terrain-status" role="status">Loading terrain...</span></figcaption></figure>'
@@ -88,25 +82,35 @@ def render_compare(a_id: str, b_id: str) -> str:
         '<noscript>Enable JavaScript for the terrains.</noscript>\n'
         '<script src="/static/terrain.js" defer></script>'
     )
-    return _page(f"Compare {a_id} vs {b_id} - model-viz", body)
+    return _page(f"Compare {a_id} vs {b_id} - model-viz", body, "compare")
 
 
 def _item(e: dict) -> str:
     i = e["id"]
+    q = html.escape(quote(i, safe=""), quote=True)
     if e.get("error") is not None:
-        return f'<li>{html.escape(i)} <span class="unreadable">(unreadable: {html.escape(str(e["error"]))})</span></li>'
+        return (f'<li>{html.escape(i)} '
+                f'<span class="unreadable">(unreadable: {html.escape(str(e["error"]))})</span></li>')
     n = e.get("tensor_error_count") or 0
     extra = f' <span class="tensor-errors">({n} tensor error{"s" if n != 1 else ""})</span>' if n > 0 else ""
-    return f'<li><a href="/view/{quote(i, safe="")}">{html.escape(i)}</a>{extra}</li>'
+    meta = []
+    if isinstance(e.get("format"), str):
+        meta.append(f'<span class="chip">{html.escape(e["format"])}</span>')
+    if _num(e.get("tensor_count")):
+        meta.append(f'<span class="chip">{int(e["tensor_count"]):,} tensors</span>')
+    chips = f'<div class="chips">{"".join(meta)}</div>' if meta else ""
+    return (f'<li class="model-card" data-model-id="{html.escape(i, quote=True)}">'
+            f'<a href="/view/{q}">{html.escape(i)}</a>{extra}{chips}</li>')
 
 
 def render_index(entries: list[dict]) -> str:
     """Render the index page; entries are dicts with "id" and optional "error".
 
-    Errored entries are shown as non-link text marked unreadable.
+    Errored entries are shown as non-link text marked unreadable. Facts for each
+    model are fetched lazily by /static/index.js from the catalog endpoint.
     """
     if entries:
-        body = "<ul>\n" + "\n".join(_item(e) for e in entries) + "\n</ul>"
+        body = '<ul class="model-grid">\n' + "\n".join(_item(e) for e in entries) + "\n</ul>"
     else:
         body = "<p>No models found.</p>"
     ok = [e["id"] for e in entries if e.get("error") is None]
@@ -116,24 +120,26 @@ def render_index(entries: list[dict]) -> str:
             for i in ok
         )
         body += (
-            '\n<h2>Compare</h2>\n<form action="/compare" method="get">\n'
+            '\n<section id="compare" class="card"><h2>Compare two models</h2>\n'
+            '<form action="/compare" method="get" class="row">\n'
             f'<label>A <select name="a">{opt(ok[0])}</select></label>\n'
             f'<label>B <select name="b">{opt(ok[1])}</select></label>\n'
             '<button type="submit">Compare</button>\n</form>\n'
             f'<p><a href="/compare?a={quote(ok[0], safe="")}&amp;b={quote(ok[1], safe="")}">'
-            f"Compare {html.escape(ok[0])} and {html.escape(ok[1])}</a></p>"
+            f"Compare {html.escape(ok[0])} and {html.escape(ok[1])}</a></p></section>"
         )
-    return (
-        _head("model-viz")
-        + "<h1>model-viz</h1>\n"
-        "<p>This page lists the models served by this instance, as reported by "
-        "/api/models. Follow a link to see the tensors of a model.</p>\n"
-        f"{body}\n</body>\n</html>\n"
+    return _page(
+        "model-viz",
+        "<h1>Models</h1>\n"
+        '<p class="muted lead">The models served by this instance, as reported by '
+        "/api/models. Open one to explore its tensors and what their patterns may mean.</p>\n"
+        f'{body}\n<script src="/static/index.js" defer></script>',
+        "models",
     )
 
 
-def _page(title: str, body: str) -> str:
-    return _head(title) + f"{body}\n</body>\n</html>\n"
+def _page(title: str, body: str, current: str = "") -> str:
+    return _head(title, current) + f'<main class="page">\n{body}\n</main>\n</body>\n</html>\n'
 
 
 def render_error_page(title: str, detail: str) -> str:
@@ -284,72 +290,227 @@ def render_findings(terrain: object, model_id: str | None = None) -> str:
     return out + "\n</section>"
 
 
-def render_model(model_id: str, rows: list[dict], layer: int | None = None, terrain: dict | None = None) -> str:
-    """Render the page for one model: stats and a rendered image per tensor."""
+_GROUP_ORDER = ("attention", "norm", "router", "shared_expert", "experts", "mlp", "embedding", "output", "other")
+_LAYER_PREFIX = re.compile(r"^.*?(?:layers|blk|blocks?|h)\.\d+\.")
+_EXPERT_RE = re.compile(r"^(.*?\.experts\.)(\d+)(\..*)$")
+FAMILY_MIN = 8
+GALLERY_MAX = 300
+
+
+def _group_of(name: str) -> str:
+    n = name.lower()
+    if "embed" in n or "tok_embd" in n or "wte" in n:
+        return "embedding"
+    if "lm_head" in n or n in ("output.weight", "output"):
+        return "output"
+    if "shared_expert" in n or "shexp" in n:
+        return "shared_expert"
+    if "expert" in n or "_exps" in n:
+        return "experts"
+    if "norm" in n:
+        return "norm"
+    if "router" in n or "ffn_gate_inp" in n or re.search(r"\.gate\.(weight|bias)$", n):
+        return "router"
+    if "attn" in n or "attention" in n:
+        return "attention"
+    if "mlp" in n or "ffn" in n:
+        return "mlp"
+    return "other"
+
+
+def build_fallback_catalog(model_id: str, rows: list[dict]) -> dict:
+    """A compact catalog (layers, expert families) built from tensor headers alone.
+
+    Used when no catalog is passed in; the shape follows the /api/models/<id>/catalog contract.
+    """
+    layers: dict[int | None, list[dict]] = {}
+    fams: dict[tuple, dict] = {}
+    for r in rows:
+        name = str(r.get("name", ""))
+        ly = classify(name)[0]
+        rest = _LAYER_PREFIX.sub("", name, count=1) if ly is not None else name
+        shape = [int(d) for d in (r.get("shape") or []) if isinstance(d, int)]
+        dtype = str(r.get("dtype", ""))
+        grp = _group_of(name)
+        bucket = layers.setdefault(ly, [])
+        leaf = {"kind": "tensor", "name": name, "label": rest, "dtype": dtype, "shape": shape, "group": grp}
+        m = _EXPERT_RE.match(name)
+        if not m:
+            bucket.append(leaf)
+            continue
+        tpl = m.group(1) + "{E}" + m.group(3)
+        fam = fams.get((ly, tpl))
+        if fam is None:
+            lab = _LAYER_PREFIX.sub("", tpl, count=1) if ly is not None else tpl
+            fam = fams[(ly, tpl)] = {"kind": "family", "template": tpl, "label": re.sub(r"\.weight$", "", lab),
+                                     "count": 0, "indices": [], "dtypes": [], "shape": shape, "group": grp, "_rows": []}
+            bucket.append(fam)
+        fam["count"] += 1
+        fam["indices"].append(int(m.group(2)))
+        if dtype not in fam["dtypes"]:
+            fam["dtypes"].append(dtype)
+        if fam["count"] < FAMILY_MIN:
+            fam["_rows"].append(leaf)
+    out = []
+    for ly in sorted(layers, key=lambda k: (k is None, k if k is not None else 0)):
+        items: list[dict] = []
+        for it in layers[ly]:
+            if it["kind"] == "family":
+                small = it.pop("_rows")
+                if it["count"] < FAMILY_MIN:
+                    items.extend(small)
+                    continue
+                it["indices"].sort()
+                it["first"], it["last"] = it["indices"][0], it["indices"][-1]
+                if it["indices"] == list(range(it["first"], it["last"] + 1)):
+                    del it["indices"]
+            items.append(it)
+        items.sort(key=lambda it: _GROUP_ORDER.index(it["group"]))
+        out.append({"layer": ly, "label": "Other" if ly is None else f"Layer {ly}", "hidden_aux": 0, "items": items})
+    return {
+        "model": {"id": model_id, "format": "", "tensor_count": len(rows), "config": None,
+                  "describe": {"title": model_id, "facts": [["Tensors", f"{len(rows):,}"]], "what": ""}},
+        "tensor_count": len(rows), "layers": out,
+    }
+
+
+def _json_script(obj: object) -> str:
+    """JSON for a <script type=application/json> block: nothing in it can close the tag."""
+    text = json.dumps(obj, separators=(",", ":"))
+    for ch, rep in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"), (" ", "\\u2028"), (" ", "\\u2029")):
+        text = text.replace(ch, rep)
+    return text
+
+
+def _filter_catalog(cat: dict, layer: int | None) -> dict:
+    if layer is None:
+        return cat
+    out = dict(cat)
+    out["layers"] = [ly for ly in cat.get("layers", []) if ly.get("layer") == layer]
+    return out
+
+
+def _gallery(model_id: str, rows: list[dict]) -> str:
+    """Per-tensor sections with lazy renders (only for a ?layer=N page)."""
     e = html.escape
-    if layer is not None:
-        rows = [r for r in rows if classify(str(r.get("name", "")))[0] == layer]
-        parts = [
-            f"<h1>{e(model_id)} \u2013 Layer {int(layer)}</h1>",
-            f'<p><a href="/view/{quote(model_id, safe="")}">All layers</a></p>',
-            '<p><a href="/view">Back to models</a></p>',
-        ]
-    else:
-        parts = [f"<h1>{e(model_id)}</h1>", '<p><a href="/view">Back to models</a></p>']
-    if not rows:
-        parts.append("<p>No tensors.</p>")
-    if rows:
-        opts = "\n".join(
-            f'<option value="{e(str(r.get("name", "")), quote=True)}">{e(str(r.get("name", "")))}</option>'
-            for r in rows
-        )
-        parts.append(
-            '<section class="viewer3d">\n<h2>3D view</h2>\n'
-            f'<label>Tensor <select id="tensor-select">\n{opts}\n</select></label>\n'
-            f'<canvas id="gl" width="720" height="480" data-model="{e(quote(model_id, safe=""), quote=True)}" '
-            'aria-label="3D view of the selected tensor"></canvas>\n'
-            '<p id="gl-status" role="status">Drag to rotate.</p>\n'
-            "<noscript>Enable JavaScript for the 3D view; the images below still work.</noscript>\n"
-            '</section>\n<script src="/static/viewer.js" defer></script>'
-        )
-    parts.append(
-        '<section class="terrain">\n<h2>Terrain</h2>\n'
-        + _terrain_canvas(model_id, "terrain", model_id)
-        + "\n<noscript>Enable JavaScript for the terrain; the rest of the page still works.</noscript>\n"
-        '<script src="/static/terrain.js" defer></script>\n</section>'
-    )
-    if rows:
-        parts.append(render_findings(terrain, model_id))
     cols = ("mean", "std", "l2_norm", "zero_fraction", "nonfinite_count")
     head = "".join(f"<th>{c}</th>" for c in ("name", "dtype", "shape") + cols)
-    groups: dict[object, list[str]] = {}
-    for r in rows:
+    shown = rows[:GALLERY_MAX]
+    secs = []
+    for r in shown:
         name = str(r.get("name", ""))
         shape = r.get("shape") or []
         shape_s = "×".join(str(d) for d in shape) if shape else "scalar"
         src = f"/api/models/{quote(model_id, safe='')}/render.png?tensor={quote(name, safe='')}"
         cells = [e(name), e(str(r.get("dtype", ""))), e(shape_s)]
         stat_cells = "".join(f'<td data-stat="{c}">…</td>' for c in cols)
-        layer = classify(name)[0]
-        groups.setdefault(layer, []).append(
-            f'<section class="tensor">\n<h2>{e(name)}</h2>\n<table data-stats-for="{e(name, quote=True)}">\n<tr>{head}</tr>\n'
+        secs.append(
+            f'<section class="tensor">\n<h3>{e(name)}</h3>\n<table data-stats-for="{e(name, quote=True)}">\n<tr>{head}</tr>\n'
             f"<tr>{''.join(f'<td>{c}</td>' for c in cells)}{stat_cells}</tr>\n</table>\n"
             f'<img data-src="{src}" alt="{e(name)}" loading="lazy">\n</section>'
         )
-    if rows:
-        parts.append('<p id="stats-status" role="status">Loading statistics…</p>')
-    order = sorted((k for k in groups if k is not None)) + ([None] if None in groups else [])
-    for k in order:
-        label = "Other tensors" if k is None else f"Layer {k}"
-        n = len(groups[k])
+    more = f'<p class="muted">Showing the first {GALLERY_MAX} of {len(rows)} tensors.</p>' if len(rows) > len(shown) else ""
+    return (
+        '<section class="card gallery"><h2>Gallery</h2>\n<p class="muted">Every tensor of this layer, with its statistics '
+        "and render. Opened lazily.</p>\n"
+        '<details class="layer-group"><summary>Show all renders</summary>\n' + "\n".join(secs) + "\n</details>\n"
+        + more + '<p id="stats-status" role="status"></p>\n</section>\n<script src="/static/model.js" defer></script>'
+    )
+
+
+def render_model(model_id: str, rows: list[dict], layer: int | None = None, terrain: dict | None = None,
+                 catalog: dict | None = None) -> str:
+    """Render the explorer page for one model.
+
+    ``catalog`` is the compact catalog (``model_viz.catalog.build_catalog``); when omitted a
+    fallback is built from ``rows``. With ``layer`` only that layer is embedded and preselected.
+    """
+    e = html.escape
+    qid = quote(model_id, safe="")
+    if layer is not None:
+        rows = [r for r in rows if classify(str(r.get("name", "")))[0] == layer]
+    cat = catalog if isinstance(catalog, dict) else build_fallback_catalog(model_id, rows)
+    if layer is not None and catalog is not None:
+        cat = _filter_catalog(cat, layer)
+    model = cat.get("model") if isinstance(cat.get("model"), dict) else {}
+    desc = model.get("describe") if isinstance(model.get("describe"), dict) else {}
+    title = str(desc.get("title") or model_id)
+    facts = [f for f in desc.get("facts", []) if isinstance(f, (list, tuple)) and len(f) == 2]
+    chips = "".join(f'<span class="chip"><span class="k">{e(str(k))}</span> {e(str(v))}</span>' for k, v in facts)
+    sub = f" – Layer {int(layer)}" if layer is not None else ""
+    bar = (
+        f'<header class="topbar"><a class="brand" href="/view">model-viz</a>'
+        f'<div class="model-head"><h1>{e(title)}{sub}</h1><div class="chips">{chips}</div></div>{_nav()}</header>\n'
+    )
+    parts: list[str] = []
+    if layer is not None:
+        parts.append(f'<p class="crumbs"><a href="/view/{qid}">All layers</a></p>')
+    if not rows:
+        parts.append('<p class="empty">No tensors.</p>')
+    else:
+        what = str(desc.get("what") or "")
         parts.append(
-            f'<details class="layer-group" data-layer="{"other" if k is None else k}">\n'
-            f"<summary>{label} ({n} tensor{'s' if n != 1 else ''})</summary>\n"
-            + "\n".join(groups[k]) + "\n</details>"
+            f'<div class="app" id="app" data-model="{e(qid, quote=True)}" '
+            f'data-layer="{"" if layer is None else int(layer)}" '
+            f'data-catalog-url="/api/models/{e(qid, quote=True)}/catalog" '
+            f'data-inspect-url="/api/models/{e(qid, quote=True)}/inspect" '
+            f'data-render-url="/api/models/{e(qid, quote=True)}/render.png?tensor=" '
+            f'data-channels-url="/api/models/{e(qid, quote=True)}/channels">\n'
+            '<aside class="pane sidebar" aria-label="Tensors">\n<h2>Tensors</h2>\n'
+            '<input id="search" type="search" placeholder="Search tensors  (press /)" autocomplete="off" '
+            'spellcheck="false" aria-label="Search tensors">\n'
+            '<div id="search-meta" class="muted small" aria-live="polite"></div>\n'
+            '<div id="tensor-list" class="tensor-list" role="listbox" aria-label="Tensor list"></div>\n</aside>\n'
+            '<section class="pane picture" aria-label="Picture">\n'
+            '<div class="tabs" role="tablist"><button role="tab" id="tab-heat" aria-selected="true" data-tab="heat">Heatmap</button>'
+            '<button role="tab" id="tab-3d" aria-selected="false" data-tab="3d">3D</button>'
+            '<button role="tab" id="tab-raw" aria-selected="false" data-tab="raw">Raw render</button>'
+            '<span id="tensor-name" class="tensor-name" title=""></span></div>\n'
+            '<div id="picture-body" class="picture-body">\n'
+            '<div id="view-heat" class="view"><div class="controls">'
+            '<label>Colour by <select id="color-by"><option value="mean">Average (signed)</option>'
+            '<option value="rms">Size (RMS)</option><option value="maxabs">Peak |w|</option></select></label>'
+            '<label class="check"><input type="checkbox" id="compress"> Compress extremes</label>'
+            '<canvas id="legend" width="320" height="50" aria-label="Colour bar"></canvas></div>'
+            '<div class="stage"><canvas id="heat" aria-label="Heatmap of the selected tensor"></canvas>'
+            '<div id="heat-tip" class="tip" hidden></div></div></div>\n'
+            '<div id="view-3d" class="view" hidden><div class="controls">'
+            '<button type="button" data-preset="reset">Reset view</button>'
+            '<button type="button" data-preset="top">Top</button>'
+            '<button type="button" data-preset="rows">Side (rows)</button>'
+            '<button type="button" data-preset="cols">Side (cols)</button>'
+            '<label>Height <select id="gl-gain"><option value="1">\u00d71</option><option value="2" selected>\u00d72</option>'
+            '<option value="4">\u00d74</option><option value="8">\u00d78</option></select></label>'
+            '<span id="gl-hint" class="muted small">Drag to rotate, scroll to zoom. Height is the block average on a fixed symlog scale.</span></div>'
+            '<div class="stage"><canvas id="gl" aria-label="3D view of the selected tensor"></canvas>'
+            '<div id="gl-labels" class="gl-labels"></div><div id="gl-readout" class="tip" hidden></div></div>'
+            '<p id="gl-status" class="muted small" role="status"></p></div>\n'
+            '<div id="view-raw" class="view" hidden><p class="muted small">The server\'s own render of this tensor '
+            '(one pixel per sampled weight, colour by sign and size).</p>'
+            '<img id="raw-img" alt="Raw render of the selected tensor"></div>\n'
+            '<p id="picture-status" class="muted" role="status"></p></div>\n</section>\n'
+            '<section class="pane panel" aria-label="What you are looking at" id="panel"><p class="muted">'
+            + (e(what) if what else "Select a tensor to see what it is.") + "</p></section>\n</div>\n"
+            f'<script type="application/json" id="catalog">{_json_script(cat)}</script>\n'
+            "<noscript><p>Enable JavaScript for the explorer; the terrain below still works.</p></noscript>"
         )
+        if layer is not None:
+            parts.append(_gallery(model_id, rows))
+    parts.append(
+        '<section class="card overview" id="overview">\n<h2>Whole-model overview</h2>\n'
+        '<p class="muted">Every layer (rows) by hidden channel (columns); height is the log10 RMS. '
+        "Click the terrain to open a layer.</p>\n"
+        + _terrain_canvas(model_id, "terrain", model_id)
+        + "\n<noscript>Enable JavaScript for the terrain; the rest of the page still works.</noscript>\n"
+        '<script src="/static/terrain.js" defer></script>\n'
+        + (render_findings(terrain, model_id) if rows else "") + "\n</section>"
+    )
+
     if rows:
-        parts.append('<script src="/static/model.js" defer></script>')
-    return _page(f"{model_id} - model-viz", "\n".join(parts))
+        parts.append("".join(f'<script src="/static/{n}" defer></script>\n'
+                             for n in ("common.js", "viewer.js", "heatmap.js", "panel.js", "explorer.js")))
+    return (_head(f"{model_id} - model-viz", "", bar) + '<main class="page wide">\n' + "\n".join(parts)
+            + "\n</main>\n</body>\n</html>\n")
 
 
 _CAPTIONS = {
@@ -381,7 +542,7 @@ def _guide_section(fid: str) -> str:
 def render_guide() -> str:
     e = html.escape
     figs = "\n".join(
-        f'<figure><canvas class="terrain-gl" id="example-{n}" width="720" height="480" '
+        f'<figure class="terrain-fig"><canvas class="terrain-gl" id="example-{n}" width="720" height="480" '
         f'data-terrain-url="/guide/examples/{n}.json" aria-label="Example terrain: {n}"></canvas>\n'
         f'<figcaption>{e(_CAPTIONS[n])} <span class="terrain-status" role="status">Loading terrain...</span>'
         "</figcaption></figure>"
@@ -413,4 +574,4 @@ def render_guide() -> str:
         '<noscript>Enable JavaScript for the terrains.</noscript>\n'
         '<script src="/static/terrain.js" defer></script>'
     )
-    return _page("Guide - model-viz", body)
+    return _page("Guide - model-viz", body, "guide")
