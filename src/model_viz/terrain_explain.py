@@ -20,6 +20,8 @@ from model_viz.terrain import counted_tensors
 EDGE_PCT = 8.0          # first/last layer vs the model median
 OUTLIER_PCT = 8.0       # any other layer
 GROUP_PCT = 5.0         # layer kinds vs each other
+GROUP_PCT_CONSISTENT = 2.0   # smaller group differences count only when consistent
+GROUP_CONSISTENCY = 0.8      # share of the group on one side of the other group's median
 TREND_PCT = 10.0        # depth trend over the full depth
 NORM_RATIO = 3.0        # max/min of the per-layer median norm gain
 RUN_PCT = 3.0           # neighbours of an edge layer that lean the same way
@@ -54,6 +56,10 @@ def _x(r: float) -> str:
     return f"{r:.0f}x" if r >= 10 else f"{r:.1f}x"
 
 
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
 def _runs(layers: list[int]) -> str:
     ls = sorted(layers)
     if not ls:
@@ -62,6 +68,9 @@ def _runs(layers: list[int]) -> str:
         return f"layer {ls[0]}"
     if ls[-1] - ls[0] + 1 == len(ls):
         return f"layers {ls[0]}-{ls[-1]}"
+    step = ls[1] - ls[0]
+    if len(ls) >= 3 and all(b - a == step for a, b in zip(ls, ls[1:])):
+        return f"every {_ordinal(step)} layer, {ls[0]}-{ls[-1]}"
     head = ", ".join(str(v) for v in ls[:6])
     return f"layers {head}" + (f" and {len(ls) - 6} more" if len(ls) > 6 else "")
 
@@ -180,9 +189,13 @@ def _group_notables(layers: list[dict], cfg: dict, config: dict | None) -> list[
                 continue
             d = med[g] - med[base]
             pct = _pct(d)
-            if abs(pct) < GROUP_PCT:
-                continue
             n, nb = len(groups[g]), len(groups[base])
+            if abs(pct) < GROUP_PCT:
+                # In a flat model a smaller difference still matters when it is consistent:
+                # nearly every layer of the group sits on the same side of the other group's median.
+                side = sum(1 for r in groups[g] if (r["level_log10"] - med[base]) * d > 0)
+                if not (abs(pct) >= GROUP_PCT_CONSISTENT and n >= 3 and side >= GROUP_CONSISTENCY * n):
+                    continue
             ls = [r["layer"] for r in groups[g]]
             lab = (lambda v: _LABEL.get(v, v))
             if dim == "storage":

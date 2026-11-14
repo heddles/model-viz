@@ -170,3 +170,24 @@ def test_endpoint(srv):
     assert body["layers"][0]["rel_pct"] < -20
     assert get(base + "m/terrain/explain")[1] == body
     assert get(base + "nope/terrain/explain")[0] == 404
+
+
+def test_small_but_consistent_group_difference():
+    """Gemma-4-like: every 6th layer is full attention and sits ~3% lower; the rest are flat."""
+    n = 30
+    full = set(range(5, n, 6))
+    lv = [-1.81 + (-0.013 if i in full else 0.0) + (0.002 if i % 2 else -0.002) for i in range(n)]
+    types = ["full_attention" if i in full else "sliding_attention" for i in range(n)]
+    out = explain_terrain(terrain(lv), {"model_type": "x"}, [], {"layer_types": types})
+    g = [x for x in out["notable"] if x["kind"] == "group_difference"]
+    assert g and g[0]["layers"] == sorted(full) and g[0]["value"] < 0
+    assert "every 6th layer, 5-29" in g[0]["headline"] and not g[0]["headline"].endswith("…")
+
+
+def test_small_inconsistent_group_difference_is_ignored():
+    n = 30
+    full = set(range(5, n, 6))
+    lv = [-1.81 + ((-0.03 if i in (5, 11) else 0.02) if i in full else 0.0) for i in range(n)]
+    types = ["full_attention" if i in full else "sliding_attention" for i in range(n)]
+    out = explain_terrain(terrain(lv), {"model_type": "x"}, [], {"layer_types": types})
+    assert not [x for x in out["notable"] if x["kind"] == "group_difference"]
