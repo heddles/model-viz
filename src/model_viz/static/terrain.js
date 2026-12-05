@@ -61,7 +61,7 @@
     "varying float v;void main(){float d=max(dot(n,lt),0.0);float t=clamp((p.y-yr.x)/yr.y,0.0,1.0);" +
     "v=(0.35+0.5*d)*(1.0-0.3*t);gl_Position=m*vec4(p,1.0);}";
   var FS = "precision mediump float;varying float v;uniform float edge;uniform float band;" +
-    "void main(){if(edge>0.5){gl_FragColor=vec4(0.86,0.8,0.93,1.0);return;}" +
+    "void main(){if(edge>1.5){gl_FragColor=vec4(0.1,0.1,0.1,1.0);return;}if(edge>0.5){gl_FragColor=vec4(0.86,0.8,0.93,1.0);return;}" +
     "float l=clamp(v,0.0,1.0);if(band>0.5)l=0.18+0.3*l;gl_FragColor=vec4(hsl(285.0/360.0,0.55,l),1.0);}";
   FS = FS.replace("void main", "float hue(float p,float q,float t){if(t<0.0)t+=1.0;if(t>1.0)t-=1.0;" +
     "if(t<1.0/6.0)return p+(q-p)*6.0*t;if(t<0.5)return q;if(t<2.0/3.0)return p+(q-p)*(2.0/3.0-t)*6.0;return p;}" +
@@ -91,8 +91,8 @@
     var uM = gl.getUniformLocation(prog, "m"), uL = gl.getUniformLocation(prog, "lt");
     var uY = gl.getUniformLocation(prog, "yr"), uE = gl.getUniformLocation(prog, "edge");
     var uB = gl.getUniformLocation(prog, "band");
-    var bufT = gl.createBuffer(), bufL = gl.createBuffer(), bufN = gl.createBuffer();
-    S.nt = 0;
+    var bufT = gl.createBuffer(), bufL = gl.createBuffer(), bufN = gl.createBuffer(), bufC = gl.createBuffer();
+    S.nt = 0; S.nc = 0;
     S.yr = [0, 1];
     S.setMesh = function (layers, bins, heights, base, yr) {
       var L = layers, B = bins, y = [], i, j;
@@ -166,8 +166,34 @@
       gl.disable(gl.POLYGON_OFFSET_FILL);
       pass(bufN, gl.TRIANGLES, S.nt, 0);
       pass(bufL, gl.LINES, S.lines, 1);
+      gl.disable(gl.DEPTH_TEST);
+      pass(bufC, gl.LINES, S.nc, 2);
+      if (S.onDraw) S.onDraw();
     };
     function redraw() { if (!S.pending) { S.pending = true; requestAnimationFrame(S.draw); } }
+    // Cursor on grid cell (i, j): a post with a small cross on top; null clears it.
+    S.setCursor = function (i, j) {
+      var g = S.grid, v = [];
+      if (g && i != null && g.y[i] && g.y[i][j] != null) {
+        var x = (g.B > 1 ? j / (g.B - 1) : 0.5) - 0.5, z = (g.L > 1 ? i / (g.L - 1) : 0.5) - 0.5;
+        var y = g.y[i][j], t = y + 0.15, k = 0.025;
+        [[x, y, z, x, t, z], [x - k, t, z, x + k, t, z], [x, t, z - k, x, t, z + k]].forEach(function (q) {
+          v.push(q[0], q[1], q[2], 0, 1, 0, q[3], q[4], q[5], 0, 1, 0);
+        });
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, bufC); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
+      S.nc = v.length / 6; redraw();
+    };
+    // Client (page viewport) coordinates of the top of cell (i, j), or null when it is behind the camera.
+    S.project = function (i, j) {
+      var g = S.grid, m = S.mvp, r = canvas.getBoundingClientRect();
+      if (!g || !m || !g.y[i] || g.y[i][j] == null || !r.width) return null;
+      var x = (g.B > 1 ? j / (g.B - 1) : 0.5) - 0.5, z = (g.L > 1 ? i / (g.L - 1) : 0.5) - 0.5, y = g.y[i][j];
+      var w = m[3] * x + m[7] * y + m[11] * z + m[15];
+      if (w <= 0) return null;
+      var sx = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w, sy = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w;
+      return [r.left + (sx + 1) / 2 * r.width, r.top + (1 - sy) / 2 * r.height];
+    };
     // Nearest grid vertex to a client point, as {i: layer index, j: bin}, or null.
     S.pick = function (cx, cy) {
       var g = S.grid, m = S.mvp;
@@ -186,26 +212,54 @@
       }
       return best;
     };
-    var drag = null, moved = false;
+    // Pointers: one drags (rotate), two pinch (zoom). A press that moves less than TAP px is a tap.
+    var TAP = 4, pts = {}, npts = 0, drag = null, moved = false, pinch = null;
+    S.pointerType = "mouse";
+    function clampDist(d) { return Math.max(0.8, Math.min(8, d)); }
+    function span() {
+      var k = Object.keys(pts);
+      return Math.hypot(pts[k[0]].x - pts[k[1]].x, pts[k[0]].y - pts[k[1]].y) || 1;
+    }
     canvas.addEventListener("pointerdown", function (e) {
-      drag = { x: e.clientX, y: e.clientY }; moved = false;
+      if (!pts[e.pointerId]) npts++;
+      pts[e.pointerId] = { x: e.clientX, y: e.clientY };
+      S.pointerType = e.pointerType || "mouse";
+      if (npts === 1) { drag = { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY }; moved = false; }
+      else if (npts === 2) { pinch = { s0: span(), d0: S.dist }; drag = null; moved = true; }
       if (canvas.setPointerCapture) canvas.setPointerCapture(e.pointerId);
       canvas.style.cursor = "grabbing";
     });
     canvas.addEventListener("pointermove", function (e) {
+      if (!pts[e.pointerId]) return;
+      pts[e.pointerId] = { x: e.clientX, y: e.clientY };
+      if (pinch && npts >= 2) { S.dist = clampDist(pinch.d0 * pinch.s0 / span()); redraw(); return; }
       if (!drag) return;
-      moved = true;
+      if (!moved) {
+        if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < TAP) return;
+        moved = true;
+        if (S.onDragStart) S.onDragStart();
+      }
       S.yaw += (e.clientX - drag.x) * 0.01;
       S.pitch = Math.max(0.087, Math.min(1.484, S.pitch + (e.clientY - drag.y) * 0.01));
-      drag = { x: e.clientX, y: e.clientY }; redraw();
+      drag.x = e.clientX; drag.y = e.clientY; redraw();
     });
     S.wasDrag = function () { return moved; };
-    function up() { drag = null; canvas.style.cursor = "grab"; }
+    function up(e) {
+      var was = pts[e.pointerId];
+      if (was) { delete pts[e.pointerId]; npts--; }
+      var tap = was && npts === 0 && drag && !moved && e.type === "pointerup";
+      if (npts < 2) pinch = null;
+      if (npts === 1) {   // one finger left after a pinch: keep rotating from where it is
+        var k = Object.keys(pts)[0]; drag = { x: pts[k].x, y: pts[k].y, sx: pts[k].x, sy: pts[k].y };
+      }
+      if (npts === 0) { drag = null; canvas.style.cursor = "grab"; }
+      if (tap && S.onTap && e.pointerType !== "mouse") S.onTap(e.clientX, e.clientY);
+    }
     canvas.addEventListener("pointerup", up);
     canvas.addEventListener("pointercancel", up);
     canvas.addEventListener("wheel", function (e) {
       e.preventDefault();
-      S.dist = Math.max(0.8, Math.min(8, S.dist * Math.exp(e.deltaY * 0.001))); redraw();
+      S.dist = clampDist(S.dist * Math.exp(e.deltaY * 0.001)); redraw();
     }, { passive: false });
     return S;
   }
@@ -285,7 +339,7 @@
   function hover(item, S, idle) {
     var c = item.c, url = c.getAttribute("data-terrain-url") || "", model = c.getAttribute("data-model");
     if (!/\/terrain$/.test(url)) return;
-    var cache = {}, timer = null, seq = 0;
+    var cache = {}, seq = 0;
     function cell(layer, bin) {
       var k = layer + "," + bin;
       if (!cache[k]) {
@@ -297,26 +351,96 @@
       }
       return cache[k];
     }
-    c.addEventListener("mousemove", function (e) {
+    // --- tooltip, touch and keyboard -------------------------------------------------
+    var fig = c.parentNode, tip = document.createElement("div"), hint = document.createElement("p");
+    tip.className = "terrain-tip"; tip.hidden = true; tip.id = (c.id || "terrain") + "-tip";
+    var tl = [0, 1, 2].map(function () { var d = document.createElement("div"); tip.appendChild(d); return d; });
+    tl[0].className = "tip-where";
+    fig.appendChild(tip);
+    hint.className = "terrain-hint muted";
+    hint.textContent = "Keyboard: Tab to the terrain, arrow keys move across channels and layers, Enter opens the layer, Escape clears.";
+    fig.appendChild(hint);
+    c.tabIndex = 0;
+    c.setAttribute("aria-describedby", tip.id);
+    var cur = null, pinned = false, anchor = null;   // cur: {i, j}; pinned: kept after the pointer leaves
+    function same(p, q) { return !!p && !!q && p.i === q.i && p.j === q.j; }
+    function words(p) {
+      var d = item.d, h = d.heights[p.i][p.j], hid = d.hidden || d.bins, lo = Math.floor(p.j * hid / d.bins),
+        hi = Math.floor((p.j + 1) * hid / d.bins), r = Math.pow(10, h - item.med);
+      return { where: "Layer " + d.layers[p.i] + ", channels " + lo + "\u2013" + hi,
+               rms: "RMS " + fmt(Math.pow(10, h)) + ", " + fmt(r) + " times this model\u2019s median" };
+    }
+    function place() {
+      if (!cur || !anchor) return;
+      var fr = fig.getBoundingClientRect(), x = anchor[0] - fr.left + 14, y = anchor[1] - fr.top + 14;
+      if (x + tip.offsetWidth > fr.width) x = Math.max(0, anchor[0] - fr.left - 14 - tip.offsetWidth);
+      if (y + tip.offsetHeight > fr.height) y = Math.max(0, anchor[1] - fr.top - 14 - tip.offsetHeight);
+      tip.style.left = Math.round(x) + "px"; tip.style.top = Math.round(y) + "px";
+    }
+    function clear() {
+      cur = null; pinned = false; anchor = null; tip.hidden = true; seq++;
+      S.setCursor(null); item.say(idle);
+    }
+    function select(p, at, pin) {
+      var my = ++seq, w = words(p), layer = item.d.layers[p.i];
+      if (!same(p, cur)) S.setCursor(p.i, p.j);
+      cur = p; pinned = pin; anchor = at;
+      tl[0].textContent = w.where; tl[1].textContent = w.rms; tl[2].textContent = "Main contributor: \u2026";
+      tip.hidden = false; place();
+      item.say(w.where + ": " + w.rms);
+      cell(layer, p.j).then(function (d) {
+        if (my !== seq || !d.tensors || !d.tensors.length) return;
+        var t = d.tensors[0], top = t.name + " (" + t.role + ", " + Math.round(t.share * 100) + "%)";
+        tl[2].textContent = "Main contributor: " + top; place();
+        item.say("layer " + d.layer + ", ch " + d.channels[0] + "-" + d.channels[1] + ": " + top);
+      }).catch(function () { if (my === seq) tl[2].textContent = ""; });
+    }
+    S.onDraw = function () { if (cur && pinned) { var a = S.project(cur.i, cur.j); if (a) { anchor = a; place(); } } };
+    S.onDragStart = function () { if (!pinned) clear(); };
+    var timer = null;
+    c.addEventListener("pointermove", function (e) {
+      if (e.pointerType !== "mouse" || e.buttons) return;
       var cx = e.clientX, cy = e.clientY;
       if (timer) clearTimeout(timer);
-      timer = setTimeout(function () {
-        var p = S.pick(cx, cy), my = ++seq;
-        if (!p) { item.say(idle); return; }
-        var layer = item.d.layers[p.i];
-        cell(layer, p.j).then(function (d) {
-          if (my !== seq || !d.tensors || !d.tensors.length) return;
-          var t = d.tensors[0];
-          item.say("layer " + d.layer + ", ch " + d.channels[0] + "-" + d.channels[1] + ": " + t.name +
-                   " (" + t.role + ", " + Math.round(t.share * 100) + "%)");
-        }).catch(function () {});
-      }, 120);
+      timer = setTimeout(function () {   // picking scans the grid, so not on every event
+        var p = S.pick(cx, cy);
+        if (p) select(p, [cx, cy], false); else if (!pinned) clear();
+      }, 30);
     });
-    c.addEventListener("mouseleave", function () { if (timer) clearTimeout(timer); seq++; item.say(idle); });
+    c.addEventListener("pointerleave", function (e) {
+      if (e.pointerType !== "mouse") return;
+      if (timer) clearTimeout(timer);
+      if (!pinned) clear();
+    });
+    // Touch and pen: a tap inspects the cell; a second tap on the same cell opens its layer.
+    function open(p) {
+      if (model) window.location.href = "/view/" + encodeURIComponent(model) + "?layer=" + item.d.layers[p.i];
+    }
+    S.onTap = function (cx, cy) {
+      var p = S.pick(cx, cy);
+      if (!p) { clear(); return; }
+      if (same(p, cur) && pinned) { open(p); return; }
+      select(p, [cx, cy], true);
+    };
     c.addEventListener("click", function (e) {
-      if (S.wasDrag() || !model) return;
+      if (S.wasDrag() || S.pointerType !== "mouse") return;   // touch is handled in onTap
       var p = S.pick(e.clientX, e.clientY);
-      if (p) window.location.href = "/view/" + encodeURIComponent(model) + "?layer=" + item.d.layers[p.i];
+      if (p) open(p);
+    });
+    c.addEventListener("keydown", function (e) {
+      var d = item.d, L = d.layers.length, B = d.bins, k = e.key, p = cur ? { i: cur.i, j: cur.j } : null;
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      if (k === "Escape") { if (cur) { clear(); e.preventDefault(); } return; }
+      if ((k === "Enter" || k === " ") && cur) { e.preventDefault(); open(cur); return; }
+      var di = k === "ArrowUp" ? 1 : k === "ArrowDown" ? -1 : 0, dj = k === "ArrowRight" ? 1 : k === "ArrowLeft" ? -1 : 0;
+      if (k === "Home") dj = -B; else if (k === "End") dj = B;
+      else if (k === "PageUp") di = Math.max(1, Math.round(L / 10)); else if (k === "PageDown") di = -Math.max(1, Math.round(L / 10));
+      if (!di && !dj) return;
+      e.preventDefault();
+      if (!p) p = { i: Math.floor((L - 1) / 2), j: Math.floor((B - 1) / 2) };   // first key press starts mid-terrain
+      else { p.i = Math.max(0, Math.min(L - 1, p.i + di)); p.j = Math.max(0, Math.min(B - 1, p.j + dj)); }
+      var a = S.project(p.i, p.j);
+      select(p, a || [c.getBoundingClientRect().left + 20, c.getBoundingClientRect().top + 20], true);
     });
   }
   function show(item, base, yr) {
