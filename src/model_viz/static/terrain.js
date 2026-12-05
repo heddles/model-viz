@@ -176,9 +176,12 @@
       var g = S.grid, v = [];
       if (g && i != null && g.y[i] && g.y[i][j] != null) {
         var x = (g.B > 1 ? j / (g.B - 1) : 0.5) - 0.5, z = (g.L > 1 ? i / (g.L - 1) : 0.5) - 0.5;
-        var y = g.y[i][j], t = y + 0.15, k = 0.025;
-        [[x, y, z, x, t, z], [x - k, t, z, x + k, t, z], [x, t, z - k, x, t, z + k]].forEach(function (s) {
-          v.push(s[0], s[1], s[2], 0, 1, 0, s[3], s[4], s[5], 0, 1, 0);
+        var y = g.y[i][j], t = y + 0.15, k = 0.03;
+        // lines are 1 px wide in WebGL, so draw the post and the cross a few times, offset a little
+        [[0, 0], [0.004, 0], [-0.004, 0], [0, 0.004], [0, -0.004]].forEach(function (o) {
+          [[x, y, z, x, t, z], [x - k, t, z, x + k, t, z], [x, t, z - k, x, t, z + k]].forEach(function (q) {
+            v.push(q[0] + o[0], q[1], q[2] + o[1], 0, 1, 0, q[3] + o[0], q[4], q[5] + o[1], 0, 1, 0);
+          });
         });
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, bufM); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
