@@ -60,8 +60,8 @@
   var VS = "attribute vec3 p;attribute vec3 n;uniform mat4 m;uniform vec3 lt;uniform vec2 yr;" +
     "varying float v;void main(){float d=max(dot(n,lt),0.0);float t=clamp((p.y-yr.x)/yr.y,0.0,1.0);" +
     "v=(0.35+0.5*d)*(1.0-0.3*t);gl_Position=m*vec4(p,1.0);}";
-  var FS = "precision mediump float;varying float v;uniform float edge;uniform float band;" +
-    "void main(){if(edge>1.5){gl_FragColor=vec4(0.1,0.1,0.1,1.0);return;}if(edge>0.5){gl_FragColor=vec4(0.86,0.8,0.93,1.0);return;}" +
+  var FS = "precision mediump float;varying float v;uniform float edge;uniform float band;uniform vec3 mk;" +
+    "void main(){if(edge>1.5){gl_FragColor=vec4(mk,1.0);return;}if(edge>0.5){gl_FragColor=vec4(0.86,0.8,0.93,1.0);return;}" +
     "float l=clamp(v,0.0,1.0);if(band>0.5)l=0.18+0.3*l;gl_FragColor=vec4(hsl(285.0/360.0,0.55,l),1.0);}";
   FS = FS.replace("void main", "float hue(float p,float q,float t){if(t<0.0)t+=1.0;if(t>1.0)t-=1.0;" +
     "if(t<1.0/6.0)return p+(q-p)*6.0*t;if(t<0.5)return q;if(t<2.0/3.0)return p+(q-p)*(2.0/3.0-t)*6.0;return p;}" +
@@ -90,7 +90,7 @@
     var lp = gl.getAttribLocation(prog, "p"), ln = gl.getAttribLocation(prog, "n");
     var uM = gl.getUniformLocation(prog, "m"), uL = gl.getUniformLocation(prog, "lt");
     var uY = gl.getUniformLocation(prog, "yr"), uE = gl.getUniformLocation(prog, "edge");
-    var uB = gl.getUniformLocation(prog, "band");
+    var uB = gl.getUniformLocation(prog, "band"), uK = gl.getUniformLocation(prog, "mk");
     var bufT = gl.createBuffer(), bufL = gl.createBuffer(), bufN = gl.createBuffer(), bufC = gl.createBuffer();
     S.nt = 0; S.nc = 0;
     S.yr = [0, 1];
@@ -152,6 +152,8 @@
       S.mvp = mul(pr, mul(tr, mul(rot, [1, 0, 0, 0, 0, ym, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])));
       gl.uniformMatrix4fv(uM, false, new Float32Array(S.mvp));
       gl.uniform3f(uL, 0.3, 0.8, 0.5);
+      if (canvas.getAttribute("data-theme") === "dark") gl.uniform3f(uK, 1.0, 0.82, 0.25);   // cursor: amber on dark, near-black on white
+      else gl.uniform3f(uK, 0.1, 0.1, 0.1);
       gl.uniform2f(uY, S.yr[0], S.yr[1]);
       function pass(buf, mode, cnt, edge) {
         if (!cnt) return;
@@ -176,9 +178,12 @@
       var g = S.grid, v = [];
       if (g && i != null && g.y[i] && g.y[i][j] != null) {
         var x = (g.B > 1 ? j / (g.B - 1) : 0.5) - 0.5, z = (g.L > 1 ? i / (g.L - 1) : 0.5) - 0.5;
-        var y = g.y[i][j], t = y + 0.15, k = 0.025;
-        [[x, y, z, x, t, z], [x - k, t, z, x + k, t, z], [x, t, z - k, x, t, z + k]].forEach(function (q) {
-          v.push(q[0], q[1], q[2], 0, 1, 0, q[3], q[4], q[5], 0, 1, 0);
+        var y = g.y[i][j], t = y + 0.15, k = 0.03, e = 0.004;
+        // lines are 1 px wide in WebGL, so draw the post and the cross a few times, offset a little
+        [[0, 0], [e, 0], [-e, 0], [0, e], [0, -e]].forEach(function (o) {
+          [[x, y, z, x, t, z], [x - k, t, z, x + k, t, z], [x, t, z - k, x, t, z + k]].forEach(function (q) {
+            v.push(q[0] + o[0], q[1], q[2] + o[1], 0, 1, 0, q[3] + o[0], q[4], q[5] + o[1], 0, 1, 0);
+          });
         });
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, bufC); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
