@@ -146,6 +146,7 @@ table.nums td:first-child { color: var(--muted); } table.nums td:last-child { te
 .terrain-fig { margin: .6rem 0; background: #fff; color: #222; border-radius: 10px; padding: .5rem; display: inline-block; max-width: 100%; }
 .terrain-fig figcaption { color: #444; font-size: .85rem; padding: .3rem .3rem 0; }
 canvas.terrain-gl { display: block; max-width: 100%; height: auto; background: #fff; border-radius: 6px; touch-action: none; cursor: grab; }
+.link-views { margin: .4rem 0; }
 .compare { display: flex; gap: 1rem; flex-wrap: wrap; }
 .diff-map canvas { max-width: 100%; border-radius: 6px; }
 section.tensor { border: 1px solid var(--line); border-radius: 8px; background: var(--bg); padding: .8rem; margin: .8rem 0; }
