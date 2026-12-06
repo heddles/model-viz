@@ -172,26 +172,23 @@
   function readingHtml(d) {
     var rd = d.reading;
     if (!rd || typeof rd !== "object") return "";
-    var h = '<section class="reading"><h3>What this shape means</h3><div class="pcard"><div class="hl">' + esc(rd.headline || "") + "</div>";
-    if (rd.points && rd.points.length) h += '<ul class="pts">' + rd.points.map(function (t) { return "<li>" + esc(t) + "</li>"; }).join("") + "</ul>";
-    h += "</div>";
+    var h = "<h5>Reading the picture</h5><p>" + esc(rd.headline || "") + "</p>";
+    if (rd.points && rd.points.length) h += "<ul>" + rd.points.map(function (t) { return "<li>" + esc(t) + "</li>"; }).join("") + "</ul>";
     if (rd.legend && rd.legend.length) {
-      h += '<details class="shape-legend"><summary>How to read stripes, spikes and flat areas</summary><table>' +
-        rd.legend.map(function (r) {
-          return "<tr><td><b>" + esc(r.look) + "</b></td><td>" + esc(r.means) + (r.label ? " " + conf(r.label) : "") + "</td></tr>";
-        }).join("") + "</table></details>";
+      h += '<table class="table"><tbody>' + rd.legend.map(function (r) {
+        return "<tr><td>" + esc(r.look) + "</td><td>" + esc(r.means) + (r.label ? " " + conf(r.label) : "") + "</td></tr>";
+      }).join("") + "</tbody></table>";
     }
     var ic = rd.if_changed, others = otherModels(d);
     if (ic) {
-      h += '<div class="pcard"><div class="hl">If the model had been trained differently</div>' +
-        (ic.known ? '<p style="margin:.3rem 0 0">' + esc(ic.known) + " " + (ic.known_label ? conf(ic.known_label) : "") + "</p>" : "") +
-        (ic.unknown ? '<p style="margin:.4rem 0 0">' + esc(ic.unknown) + " " + (ic.unknown_label ? conf(ic.unknown_label) : "") + "</p>" : "") +
-        (others ? '<div class="muted small" style="margin-top:.5rem">Open this same tensor in:</div><div class="guide-actions">' + others + "</div>" : "") + "</div>";
+      h += "<h5>If it had been trained differently</h5>" + (ic.known ? "<p>" + esc(ic.known) + " " + (ic.known_label ? conf(ic.known_label) : "") + "</p>" : "") +
+        (ic.unknown ? "<p>" + esc(ic.unknown) + " " + (ic.unknown_label ? conf(ic.unknown_label) : "") + "</p>" : "") +
+        (others ? '<div class="guide-actions">' + others + "</div>" : "");
     }
-    return h + "</section>";
+    return h;
   }
 
-  /* ---- card 1: what this tensor does, and what its rows and columns physically are ---------------------------- */
+  /* ---- what a row, a column, a stripe and a band are, per tensor kind (shown in the details drawer) ---- */
   var KINDS = [["q", /(^|[._])(q_proj|attn_q|wq)(\.|_|$)/], ["k", /(^|[._])(k_proj|attn_k|wk)(\.|_|$)/], ["v", /(^|[._])(v_proj|attn_v|wv)(\.|_|$)/],
     ["o", /(^|[._])(o_proj|attn_output|wo|out_proj)(\.|_|$)/], ["gate", /(^|[._])(gate_proj|ffn_gate|w1)(\.|_|$)/], ["up", /(^|[._])(up_proj|ffn_up|w3)(\.|_|$)/],
     ["down", /(^|[._])(down_proj|ffn_down|w2)(\.|_|$)/], ["embed", /(embed_tokens|token_embd|wte)/]];
@@ -232,54 +229,57 @@
   };
   function cardRole(d, role, gloss, used) {
     var kind = MV.kindOf(d.name, (d.shape || []).length), u = UNITS[kind];
-    var h = '<section class="icard" id="ins-role" aria-label="Functional role and geometry"><div class="ic-head"><span class="ic-n">1</span><h3>What this tensor does</h3></div><div class="ic-body">';
+    var h = '<div class="det-body">';
     if (role.what) h += "<p>" + glossify(role.what, gloss, used) + "</p>";
     var dl = "";
     if (role.rows) dl += "<dt>Rows</dt><dd>" + glossify(role.rows, gloss, used) + "</dd>";
     if (role.cols) dl += "<dt>Columns</dt><dd>" + glossify(role.cols, gloss, used) + "</dd>";
     if (dl) h += "<dl>" + dl + "</dl>";
     if (u && u.rows) {
-      h += '<div class="plain"><div class="muted small">In plain words</div><ul>' +
-        "<li><b>Each row</b> is " + esc(u.rows) + ".</li><li><b>Each column</b> is " + esc(u.cols) + ".</li>" +
-        "<li>On the heatmap, " + esc(u.stripe) + "; " + esc(u.band) + ".</li></ul>" +
-        (u.src ? '<div class="muted small">Basis: ' + esc(u.src) + ".</div>" : "") + "</div>";
+      h += "<p>Each row is " + esc(u.rows) + ". Each column is " + esc(u.cols) + ". On the map, " + esc(u.stripe) + "; " + esc(u.band) + ".</p>" +
+        (u.src ? '<p class="sub">Basis: ' + esc(u.src) + ".</p>" : "");
     }
-    if (role.reading) h += '<p class="muted small" style="margin:.5rem 0 0">' + glossify(role.reading, gloss, used) + "</p>";
-    return h + "</div></section>";
+    if (role.reading) h += '<p class="sub">' + glossify(role.reading, gloss, used) + "</p>";
+    return h + "</div>";
   }
+  // One place for the methods, the sources and the confidence labels (not repeated beside every reading).
+  var METHOD = '<section class="det" id="det-method"><h4>Methods and sources</h4><div class="det-body">' +
+    '<p>Everything above is computed from the weights alone, without any data, and describes this tensor, not what the model does. ' +
+    'Large is not the same as important, and none of it measures capability.</p>' +
+    '<p><span class="conf" data-c="well established">well established</span> several independent papers. ' +
+    '<span class="conf" data-c="plausible">plausible</span> follows from established results but is not shown for this measurement. ' +
+    '<span class="conf" data-c="not known">not known</span> no good evidence either way.</p>' +
+    '<ul class="sources"><li>Spectrum, effective rank, α: Martin &amp; Mahoney, JMLR 2021 and Nature Communications 2021; Clauset, Shalizi &amp; Newman, SIAM Review 2009.</li>' +
+    '<li>Attention heads: Elhage et al., <i>A Mathematical Framework for Transformer Circuits</i>, 2021.</li>' +
+    '<li>Feed-forward key-value memories: Geva et al., EMNLP 2021.</li>' +
+    '<li>Super weights: Yu et al., arXiv 2411.07191, 2024. Outliers and quantization: Dettmers et al., NeurIPS 2022. Norm outlier dimensions: Kovaleva et al., ACL Findings 2021.</li></ul>' +
+    '<p class="sub">Formulas, thresholds and limits: <code>docs/weight-insights.md</code>.</p></div></section>';
 
   /* ---- render -------------------------------------------------------------- */
   function render(d) {
     var gloss = d.glossary && typeof d.glossary === "object" ? d.glossary : null, role = d.role || {}, fmt = d.format || {};
     var used = {};
     var shape = (d.shape || []).join("×") || "scalar";
-    var h = '<h2 class="title">' + esc(role.title || d.name) + "</h2>" +
-      '<div class="chips" style="margin:0 0 .7rem">' + '<span class="chip">' + esc(d.dtype || "") + '</span><span class="chip">shape ' + esc(shape) + "</span>" +
-      "</div>";
-    var more = "";
     var pats = d.patterns || [];
+    var more = "";
     more += readingHtml(d);
-    more += "<section><h3>What stands out</h3>";
+    more += "<h5>What stands out</h5>";
     if (pats.length) more += pats.map(function (p, i) { return patternCard(p, i, d, gloss); }).join("");
-    else more += '<div class="pcard"><div class="hl">Nothing unusual by our checks</div><p class="muted" style="margin:.3rem 0 0">We looked for rows or columns whose size is far from the typical level, '
-      "blocks of exactly zero, and values that are not numbers. None were found, so the picture is mostly smooth texture.</p></div>";
-    more += "</section>";
-    more += '<section hidden><h3>Model-wide channels</h3><div id="ch-box"></div></section>';
+    else more += '<p class="sub">No rows or columns far from the typical level, no blocks of exactly zero and no values that are not numbers.</p>';
+    more += '<section hidden><h5>Model-wide channels</h5><div id="ch-box"></div></section>';
     if (fmt.headline || fmt.meaning) {
       var u2 = {};
-      more += "<section><h3>Format</h3><div class=\"pcard\"><div class=\"hl\">" + glossify(fmt.headline || "", gloss, u2) + "</div>" +
+      more += "<h5>Format</h5><div class=\"pcard\"><div class=\"hl\">" + glossify(fmt.headline || "", gloss, u2) + "</div>" +
         (fmt.meaning ? "<p style=\"margin:.3rem 0 0\">" + glossify(fmt.meaning, gloss, u2) + "</p>" : "") +
-        (fmt.confidence ? '<div class="acts">' + conf(fmt.confidence) + "</div>" : "") + "</div></section>";
+        (fmt.confidence ? '<div class="acts">' + conf(fmt.confidence) + "</div>" : "") + "</div>";
     }
-    more += "<section><h3>Numbers</h3>" + numbers(d) + '<div id="hist-box">' + histogram(d) + "</div></section>";
-    h += cardRole(d, role, gloss, used);
-    h += '<section class="icard" id="ins-spectral" aria-label="Spectral health and capacity"><div class="ic-head"><span class="ic-n">2</span><h3>Spectral health &amp; capacity</h3></div>' +
-      '<div class="ic-body"><div class="skel" style="width:80%"></div><div class="skel" style="width:60%"></div></div></section>';
-    h += '<section class="icard" id="ins-structure" aria-label="Structure breakdown"><div class="ic-head"><span class="ic-n">3</span><h3>Structure breakdown</h3></div>' +
-      '<div class="ic-body"><div class="skel" style="width:75%"></div><div class="skel" style="width:55%"></div></div></section>';
-    h += '<section class="icard" id="ins-outliers" aria-label="Outliers, super-weights and quantization risk"><div class="ic-head"><span class="ic-n">4</span><h3>Outliers, super-weights &amp; quantization risk</h3></div>' +
-      '<div class="ic-body"><div class="skel" style="width:70%"></div><div class="skel" style="width:50%"></div></div></section>';
-    h += '<details class="more-details"><summary>More: what this shape means, patterns, numbers</summary>' + more + "</details>";
+    more += "<h5>Numbers</h5>" + numbers(d) + '<div id="hist-box">' + histogram(d) + "</div>";
+    var h = '<section class="det" id="det-role"><h4>' + esc(role.title || d.name) + '</h4><p class="sub">' + esc(d.dtype || "") + ", shape " + esc(shape) + "</p>" + cardRole(d, role, gloss, used) + "</section>";
+    h += '<section class="det" id="det-spectral"><h4>Spectrum</h4><div class="det-body"><div class="skel" style="width:60%"></div></div></section>';
+    h += '<section class="det" id="det-structure"><h4>Structure</h4><div class="det-body"><div class="skel" style="width:60%"></div></div></section>';
+    h += '<section class="det" id="det-outliers"><h4>Outliers and quantization</h4><div class="det-body"><div class="skel" style="width:60%"></div></div></section>';
+    h += '<section class="det"><h4>Patterns and numbers</h4>' + more + "</section>";
+    h += METHOD;
     panel.innerHTML = h;
     refreshChannels();
     panel.scrollTop = 0;

@@ -98,7 +98,7 @@ def test_compare_findings():
     c = render_compare("a", "b")
     for fid in ("level", "quantization", "norms", "similar"):
         assert f"/guide#{fid}" in c and FEATURES[fid]["may_mean"] in c
-    assert 'class="diff-explain"' in c
+    assert 'class="info"' in c and 'id="info-the-difference-map"' in c        # the explanation is a closed popover now
 
 
 def test_norm_band_check_link_is_contract_anchor():

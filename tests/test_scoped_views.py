@@ -159,31 +159,34 @@ def _page(base, path):
     return body.decode()
 
 
-def test_model_page_has_two_scopes_whole_model_first(served):
+def test_model_page_has_two_views_whole_model_first(served):
     page = _page(served, "/view/alpha")
     m, t = page.index('id="scope-model"'), page.index('id="scope-tensor"')
     assert m < t                                                   # zoom out first, then zoom in
-    assert "WHOLE MODEL" in page and "SELECTED LAYER / TENSOR" in page and 'class="scope-bar"' in page
+    assert 'class="scope-bar"' in page and ">Whole model<" in page and "Layer inspector" in page and 'role="tablist"' in page
     assert 'href="#scope-model"' in page and 'href="#scope-tensor"' in page and 'id="scope-now"' in page
-    assert 'id="inspect-banner"' in page and "Back to the whole model" in page
-    assert page.index('id="overview"') < t < page.index('id="app"')   # the overview is inside the model band, the explorer in the other
+    assert 'data-views="switch"' in page and re.search(r'<section id="scope-tensor"[^>]*\shidden', page)   # one view at a time
+    assert 'id="inspect-banner"' in page and 'id="kpi-strip"' in page and 'id="ib-title"' in page
+    assert page.index('id="overview"') < t < page.index('id="app"')   # the overview is inside the model view, the explorer in the other
     assert "/static/scope.js" in page and raw(served + "/static/scope.js")[0] == 200
-    assert "Whole-model overview" not in page                       # replaced by the scope band heading
+    assert "WHOLE MODEL" not in page and "SELECTED LAYER" not in page and "Zoom out" not in page   # no band badges or headings
 
 
-def test_layer_page_banner_and_scope_now(served):
+def test_layer_page_header_and_way_back(served):
     page = _page(served, "/view/alpha?layer=1")
-    assert "Inspecting: layer 1" in page and "layer 1: choose one of its tensors" in page
+    assert ">Layer 1<" in page and "Layer 1: choose one of its tensors" in page
+    assert 'href="/view/alpha#scope-tensor"' in page and "Show all layers" in page
 
 
-def test_every_chart_says_what_it_shows_and_what_to_look_for(served):
+def test_every_chart_has_a_title_one_line_and_a_closed_popover(served):
     page = _page(served, "/view/alpha")
-    for cid in ("ov-profile", "ov-strip", "ov-norms"):
+    for cid in ("ov-profile", "ov-strip", "ov-norms", "ov-map"):
         sect = re.search(rf'<section class="ov-chart" id="{cid}".*?</section>', page, re.S).group(0)
-        assert "What it shows:" in sect and "Look for:" in sect, cid
-    assert "What it shows:" in page and page.count("Look for:") >= 5      # + map + heatmap
+        assert '<p class="sub">' in sect and 'class="info"' in sect and "<h3>" in sect, cid
+        pop = re.search(r'<span class="info-pop"[^>]*hidden>(.*?)</span></span>', sect, re.S).group(1)
+        assert "What it shows:" in pop and "Look for:" in pop, cid          # the explanation exists, behind the ?
     assert "layer 0, the input end, at the top" in page                    # matches overview.js drawMap
-    assert "view-help" in page and "vertical stripe" in page
+    assert 'aria-expanded="false"' in page and page.count('class="info-pop"') >= 6
 
 
 def test_terrain_guide_is_reference_backed_and_truthful(served):
@@ -201,11 +204,12 @@ def test_terrain_guide_is_reference_backed_and_truthful(served):
     assert "flatten" not in low and "collapse" not in low and "reasoning layers" not in low and "prune" not in low
 
 
-def test_terrain_guide_compare_buttons_only_for_other_models(served):
-    g = re.search(r'<aside class="terrain-guide".*?</aside>', _page(served, "/view/alpha"), re.S).group(0)
-    assert 'href="/compare?a=alpha&amp;b=beta"' in g and "b=alpha" not in g
+def test_compare_pills_only_for_other_models(served):
+    page = _page(served, "/view/alpha")
+    strip = re.search(r'<div class="strip" id="ov-pills".*?</div>', page, re.S).group(0)
+    assert 'href="/compare?a=alpha&amp;b=beta"' in strip and "b=alpha" not in strip
     one = render_model("solo", [{"name": "a", "dtype": "F32", "shape": [1]}], choices=[("solo", "Solo")])
-    assert "Host a second model" in one and "/compare?a=solo" not in one
+    assert "/compare?a=solo" not in one
 
 
 def test_hostile_names_are_escaped_in_scope_markup(served):
@@ -214,20 +218,19 @@ def test_hostile_names_are_escaped_in_scope_markup(served):
         assert "Beta <b>3B</b>" not in page and "Beta &lt;b&gt;3B&lt;/b&gt;" in page, path
 
 
-def test_compare_has_both_scopes_axes_and_drill_down(served):
+def test_compare_keeps_both_sections_axes_and_drill_down(served):
     page = _page(served, "/compare?a=alpha&b=beta")
-    assert page.index('id="scope-model"') < page.index('id="scope-tensor"')
-    assert "WHOLE MODEL · SIDE BY SIDE" in page and "SELECTED LAYER / TENSOR" in page and 'id="scope-bar"' in page
-    assert "Drill into a layer" in page and 'id="compare-drill"' in page and 'data-a="alpha"' in page and 'data-b="beta"' in page
-    assert page.count("data-axes") == 2 and 'id="cmp-axes"' in page
-    assert "Left to right: hidden channel" in page and "/static/scope.js" in page
+    assert page.index('id="scope-model"') < page.index('id="scope-tensor"') and 'data-views="stack"' in page
+    assert "Open a layer" in page and 'id="compare-drill"' in page and 'data-a="alpha"' in page and 'data-b="beta"' in page
+    assert page.count("data-axes") == 2 and 'id="cmp-axes"' in page and page.count('data-theme="dark"') == 2
+    assert "Left to right: hidden channel" in page and "/static/scope.js" in page      # inside the closed "Read these terrains" drawer
     assert "{html" not in page and "{inspector" not in page          # no unformatted f-string left in the markup
-    assert page.index("Alpha 3B") < page.index("Beta")
+    assert page.index("Alpha 3B") < page.index("Beta") and "WHOLE MODEL" not in page
 
 
 def test_compare_render_without_choices_still_works():
     page = render_compare("a", "b")
-    assert "scope-bar" in page and "Compare: a against b" in page
+    assert 'id="scope-model"' in page and "against" in page and "compare-pick" not in page
 
 
 def test_inspect_and_explain_endpoints_carry_the_new_fields(served):
@@ -251,9 +254,9 @@ def test_static_assets_match_the_markup(served):
     v = js("viewer.js")
     assert "gl.POINTS" not in v and "drawElements" in v and "zero plane" in v and "weight value (block average)" in v
     p = js("panel.js")
-    assert "What this shape means" in p and "How to read stripes, spikes and flat areas" in p
+    assert "Reading the picture" in p and "If it had been trained differently" in p
     sc = js("scope.js")
-    assert "Self-attention" in sc and "mv-diff" in sc
+    assert "self-attention" in sc and "mv-diff" in sc and "mv-shown" in sc
     ex = js("explorer.js")
     assert ".scrollIntoView(" not in ex and "preventScroll" in ex          # selecting a tensor must not scroll the page
     assert "tensor=" in js("switcher.js")                               # switching models keeps the tensor

@@ -80,8 +80,7 @@
       fillGuide(d); return;
     }
     var role0 = d.role || {};
-    status.textContent = "Columns (left to right): " + (role0.cols || "input features") + " Rows (front to back): " + (role0.rows || "output features") +
-      " " + g.rows + " × " + g.cols + " blocks.";
+    status.textContent = g.rows + " × " + g.cols + " blocks";
     var n = g.rows * g.cols, a = d.rows >= d.cols ? 1 : Math.max(.3, d.rows / d.cols), b = d.cols >= d.rows ? 1 : Math.max(.3, d.cols / d.rows);
     G = { zm: 0, d: d, g: g, n: n, ax: b, ay: a, m: 0, names: axisNames(d), vtx: new Float32Array(n * 9), px: new Float32Array(n * 2) };
     buildIndices();
