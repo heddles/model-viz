@@ -191,6 +191,63 @@
     return h + "</section>";
   }
 
+  /* ---- card 1: what this tensor does, and what its rows and columns physically are ---------------------------- */
+  var KINDS = [["q", /(^|[._])(q_proj|attn_q|wq)(\.|_|$)/], ["k", /(^|[._])(k_proj|attn_k|wk)(\.|_|$)/], ["v", /(^|[._])(v_proj|attn_v|wv)(\.|_|$)/],
+    ["o", /(^|[._])(o_proj|attn_output|wo|out_proj)(\.|_|$)/], ["gate", /(^|[._])(gate_proj|ffn_gate|w1)(\.|_|$)/], ["up", /(^|[._])(up_proj|ffn_up|w3)(\.|_|$)/],
+    ["down", /(^|[._])(down_proj|ffn_down|w2)(\.|_|$)/], ["embed", /(embed_tokens|token_embd|wte)/]];
+  MV.kindOf = function (name, ndim) {
+    var n = String(name || "").toLowerCase();
+    if (ndim === 1) return /norm|(^|[._])ln/.test(n) ? "norm" : "vector";
+    for (var i = 0; i < KINDS.length; i++) if (KINDS[i][1].test(n)) return KINDS[i][0];
+    return "matrix";
+  };
+  // In plain words, per kind: which functional unit a row, a column, a stripe and a band are for THIS matrix.
+  // Sources: Elhage et al. 2021 (heads), Geva et al. 2021 (feed-forward key-value memories); the reference's ground rule that
+  // big is not the same as important applies to every reading here.
+  var UNITS = {
+    q: { rows: "query features, in blocks: one block of rows per attention head", cols: "residual-stream input channels",
+         stripe: "a vertical stripe is one residual channel this head-set reads unusually strongly", band: "a horizontal band is one query feature, or a whole head, with unusually large weights",
+         src: "Elhage et al. 2021: each head reads with its own Q and K rows, independently of the others" },
+    k: { rows: "key features, in blocks: one block of rows per key/value head (fewer than query heads in grouped-query attention)", cols: "residual-stream input channels",
+         stripe: "a vertical stripe is one residual channel the keys read unusually strongly", band: "a horizontal band is one key feature, or a whole KV head, with large weights",
+         src: "Elhage et al. 2021: keys decide what each position offers to be attended to" },
+    v: { rows: "value features, in blocks: one block of rows per key/value head", cols: "residual-stream input channels",
+         stripe: "a vertical stripe is one residual channel the values read unusually strongly", band: "a horizontal band is one value feature, or a whole KV head, with large weights",
+         src: "Elhage et al. 2021: values are what a head moves to the position that attends to it" },
+    o: { rows: "residual-stream output channels (what attention writes back)", cols: "head outputs, in blocks: one block of columns per attention head",
+         stripe: "a vertical stripe is one head-output feature that writes strongly", band: "a horizontal band is one residual channel that attention writes into unusually strongly",
+         src: "Elhage et al. 2021: each head writes into the residual stream through its own block of O columns" },
+    gate: { rows: "key neurons: each row is one pattern detector reading the residual stream", cols: "residual-stream input channels",
+            stripe: "a vertical stripe is one residual channel that many neurons read strongly", band: "a horizontal band is one neuron with unusually large weights",
+            src: "Geva et al. 2021 (GPT-style feed-forward; SwiGLU adds a gate, so read it as an analogy)" },
+    up: { rows: "key neurons: each row is one pattern detector reading the residual stream", cols: "residual-stream input channels",
+          stripe: "a vertical stripe is one residual channel that many neurons read strongly", band: "a horizontal band is one neuron with unusually large weights",
+          src: "Geva et al. 2021 (GPT-style feed-forward; SwiGLU adds a gate, so read it as an analogy)" },
+    down: { rows: "residual-stream output channels (what the feed-forward writes back)", cols: "value vectors: each column is what one neuron writes when it fires",
+            stripe: "a vertical stripe is one neuron whose output is unusually large", band: "a horizontal band is one residual channel that many neurons write into strongly",
+            src: "Geva et al. 2021: the second matrix holds the values; Yu et al. 2024 found super weights here" },
+    embed: { rows: "tokens: row t is the starting vector of token t", cols: "hidden channels of that vector",
+             stripe: "a vertical stripe is one hidden channel that is large for many tokens", band: "a horizontal band is one token with an unusually long vector", src: "" },
+    norm: { rows: "", cols: "", stripe: "", band: "", src: "" }
+  };
+  function cardRole(d, role, gloss, used) {
+    var kind = MV.kindOf(d.name, (d.shape || []).length), u = UNITS[kind];
+    var h = '<section class="icard" id="ins-role" aria-label="Functional role and geometry"><div class="ic-head"><span class="ic-n">1</span><h3>What this tensor does</h3></div><div class="ic-body">';
+    if (role.what) h += "<p>" + glossify(role.what, gloss, used) + "</p>";
+    var dl = "";
+    if (role.rows) dl += "<dt>Rows</dt><dd>" + glossify(role.rows, gloss, used) + "</dd>";
+    if (role.cols) dl += "<dt>Columns</dt><dd>" + glossify(role.cols, gloss, used) + "</dd>";
+    if (dl) h += "<dl>" + dl + "</dl>";
+    if (u && u.rows) {
+      h += '<div class="plain"><div class="muted small">In plain words</div><ul>' +
+        "<li><b>Each row</b> is " + esc(u.rows) + ".</li><li><b>Each column</b> is " + esc(u.cols) + ".</li>" +
+        "<li>On the heatmap, " + esc(u.stripe) + "; " + esc(u.band) + ".</li></ul>" +
+        (u.src ? '<div class="muted small">Basis: ' + esc(u.src) + ".</div>" : "") + "</div>";
+    }
+    if (role.reading) h += '<p class="muted small" style="margin:.5rem 0 0">' + glossify(role.reading, gloss, used) + "</p>";
+    return h + "</div></section>";
+  }
+
   /* ---- render -------------------------------------------------------------- */
   function render(d) {
     var gloss = d.glossary && typeof d.glossary === "object" ? d.glossary : null, role = d.role || {}, fmt = d.format || {};
@@ -199,31 +256,30 @@
     var h = '<h2 class="title">' + esc(role.title || d.name) + "</h2>" +
       '<div class="chips" style="margin:0 0 .7rem">' + '<span class="chip">' + esc(d.dtype || "") + '</span><span class="chip">shape ' + esc(shape) + "</span>" +
       "</div>";
-    if (role.what) h += "<p>" + glossify(role.what, gloss, used) + "</p>";
-    var how = [];
-    if (role.reading) how.push("<p style=\"margin:0 0 .5rem\">" + glossify(role.reading, gloss, used) + "</p>");
-    var dl = "";
-    if (role.rows) dl += "<dt>Rows</dt><dd>" + glossify(role.rows, gloss, used) + "</dd>";
-    if (role.cols) dl += "<dt>Columns</dt><dd>" + glossify(role.cols, gloss, used) + "</dd>";
-    if (dl) how.push("<dl>" + dl + "</dl>");
-    how.push('<p class="muted small" style="margin:.5rem 0 0">Each cell of the heatmap is a block of weights; hover it for the numbers. Colour bar and axes show real values and real row and column indices.</p>');
-    h += '<section><h3>How to read this picture</h3><div class="how">' + how.join("") + "</div></section>";
-
-    h += readingHtml(d);
+    var more = "";
     var pats = d.patterns || [];
-    h += "<section><h3>What stands out</h3>";
-    if (pats.length) h += pats.map(function (p, i) { return patternCard(p, i, d, gloss); }).join("");
-    else h += '<div class="pcard"><div class="hl">Nothing unusual by our checks</div><p class="muted" style="margin:.3rem 0 0">We looked for rows or columns whose size is far from the typical level, ' +
+    more += readingHtml(d);
+    more += "<section><h3>What stands out</h3>";
+    if (pats.length) more += pats.map(function (p, i) { return patternCard(p, i, d, gloss); }).join("");
+    else more += '<div class="pcard"><div class="hl">Nothing unusual by our checks</div><p class="muted" style="margin:.3rem 0 0">We looked for rows or columns whose size is far from the typical level, '
       "blocks of exactly zero, and values that are not numbers. None were found, so the picture is mostly smooth texture.</p></div>";
-    h += "</section>";
-    h += '<section hidden><h3>Model-wide channels</h3><div id="ch-box"></div></section>';
+    more += "</section>";
+    more += '<section hidden><h3>Model-wide channels</h3><div id="ch-box"></div></section>';
     if (fmt.headline || fmt.meaning) {
       var u2 = {};
-      h += "<section><h3>Format</h3><div class=\"pcard\"><div class=\"hl\">" + glossify(fmt.headline || "", gloss, u2) + "</div>" +
+      more += "<section><h3>Format</h3><div class=\"pcard\"><div class=\"hl\">" + glossify(fmt.headline || "", gloss, u2) + "</div>" +
         (fmt.meaning ? "<p style=\"margin:.3rem 0 0\">" + glossify(fmt.meaning, gloss, u2) + "</p>" : "") +
         (fmt.confidence ? '<div class="acts">' + conf(fmt.confidence) + "</div>" : "") + "</div></section>";
     }
-    h += "<section><h3>Numbers</h3>" + numbers(d) + '<div id="hist-box">' + histogram(d) + "</div></section>";
+    more += "<section><h3>Numbers</h3>" + numbers(d) + '<div id="hist-box">' + histogram(d) + "</div></section>";
+    h += cardRole(d, role, gloss, used);
+    h += '<section class="icard" id="ins-spectral" aria-label="Spectral health and capacity"><div class="ic-head"><span class="ic-n">2</span><h3>Spectral health &amp; capacity</h3></div>' +
+      '<div class="ic-body"><div class="skel" style="width:80%"></div><div class="skel" style="width:60%"></div></div></section>';
+    h += '<section class="icard" id="ins-structure" aria-label="Structure breakdown"><div class="ic-head"><span class="ic-n">3</span><h3>Structure breakdown</h3></div>' +
+      '<div class="ic-body"><div class="skel" style="width:75%"></div><div class="skel" style="width:55%"></div></div></section>';
+    h += '<section class="icard" id="ins-outliers" aria-label="Outliers, super-weights and quantization risk"><div class="ic-head"><span class="ic-n">4</span><h3>Outliers, super-weights &amp; quantization risk</h3></div>' +
+      '<div class="ic-body"><div class="skel" style="width:70%"></div><div class="skel" style="width:50%"></div></div></section>';
+    h += '<details class="more-details"><summary>More: what this shape means, patterns, numbers</summary>' + more + "</details>";
     panel.innerHTML = h;
     refreshChannels();
     panel.scrollTop = 0;
