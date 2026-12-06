@@ -159,6 +159,17 @@ def referenced_names(index: Path) -> set[str]:
     return {v for v in wm.values() if _plain_basename(v)}
 
 
+def referenced_paths(index: Path) -> set[str]:
+    """Normalized paths of every shard a syntactically valid index names, plain names and subdirectory paths
+    (``tensors/x.safetensors``) alike, even if validation fails. Purely lexical: nothing is resolved or read."""
+    try:
+        wm = _load_weight_map(Path(index))
+    except (ValueError, OSError):
+        return set()
+    base = Path(index).parent
+    return {os.path.normpath(base / v) for v in wm.values() if _valid_shard_path(v)}
+
+
 def path_signature(path: Path) -> tuple:
     """Cache signature: (resolved path, mtime_ns, size) for the file, plus every shard for an index."""
     path = Path(path)

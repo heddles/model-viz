@@ -31,9 +31,30 @@ Python 3.11+. See `AGENTS.md` for conventions.
 - Optional `width`/`height`: plain decimal integers 1..4096 (`MAX_RENDER_DIM`). Non-integer, empty, zero, negative or `+`/whitespace values, or values over 4096 -> `400` JSON `{"error": "width must be an integer from 1 to 4096"}`, checked before any tensor is read or rendered.
 - `width`/`height` set the PNG pixel size (1..4096 each); a missing one defaults to 256, so with neither the PNG is 256x256. The same request gives the same bytes. Other unknown parameters are ignored.
 
+## Hosting several models
+
+`--models-dir` can hold any number of models at once, and the UI switches between them (a model switcher on every
+model page, and a pair of pickers with a swap button on `/compare`).
+
+- Checkpoints directly in `--models-dir` are listed as before (one file, or one sharded `*.safetensors.index.json`).
+- So is each checkpoint inside a **subdirectory** (one level; symlinks and dot-directories are ignored), which is
+  how Hugging Face lays models out: `models/qwen-3b/{model-0000N-of-0000M.safetensors, model.safetensors.index.json, config.json}`.
+  A subdirectory with one model gives that model the directory's name as its id (`qwen-3b`); with several, `dir~stem`
+  (`pair~x`). An id that is already taken gets `~2`, `~3`... appended. Single-directory use keeps its old ids.
+
+### Display names
+
+Every model has a `name` (in `/api/models`, `/api/models/{id}`, the catalog, and on `/view`, `/view/{id}` and `/compare`).
+It comes from the `config.yaml` and `config.json` in the model's directory, field by field in this order, first file
+(`config.yaml`, then `config.json`) that has the field: `name`, `model_name`, `_name_or_path` (its last path part),
+`architectures[0]`, `model_type`. With no config, or none of those fields, the name is the id (`dir~stem` shows as
+`dir/stem`). A config only names a model that is alone in its directory, so a directory of unrelated top-level files
+is not all given one name. Hugging Face's own `config.json` usually has no `name`, so for a readable name add one to
+`config.json` or write a small `config.yaml` (`name: Qwen2.5-3B-Instruct`; only top-level scalars and flat lists are read).
+
 ## Model ids
 
-- Only top-level `*.safetensors` / `*.gguf` regular files in `--models-dir` are listed; subdirectories and symlinks are ignored.
+- `*.safetensors` / `*.gguf` regular files in `--models-dir` and in its immediate subdirectories are listed (see above); symlinks and dot-directories are ignored.
 - A model's id is its file stem when that stem is unique among listed files and not equal to any listed file name; otherwise it is the full file name. `solo.safetensors` -> `solo`; `b.gguf` + `b.safetensors` -> `b.gguf`, `b.safetensors`.
 - A bare `b` returns 404 when both `b.gguf` and `b.safetensors` exist; the error lists the candidates (`unknown model; did you mean: b.gguf, b.safetensors`).
 - An id with an extension is only valid when the stem collides (then the id is the full file name): `ok.safetensors` -> `404` when `ok` is the only `ok.*` file, while `ok` -> `200`.
