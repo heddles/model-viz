@@ -5,7 +5,9 @@
   "use strict";
   var one = document.querySelector("select.model-switch[data-switch=model]");
   if (one) one.addEventListener("change", function () {
-    if (one.value) window.location.href = "/view/" + encodeURIComponent(one.value);
+    if (!one.value) return;
+    var t = new URLSearchParams(window.location.search).get("tensor");   // keep looking at the same tensor
+    window.location.href = "/view/" + encodeURIComponent(one.value) + (t ? "?tensor=" + encodeURIComponent(t) + "#scope-tensor" : "");
   });
   var form = document.getElementById("compare-pick");
   if (!form) return;

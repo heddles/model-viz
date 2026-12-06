@@ -161,6 +161,36 @@
     }
   }
 
+  /* ---- what this shape means: a live reading of this tensor, a legend, and "if trained differently" ---------- */
+  function otherModels(d) {
+    var el = document.getElementById("model-choices"), list = [], cur = el && el.getAttribute("data-current");
+    try { list = JSON.parse(el.textContent || "[]"); } catch (e) { list = []; }
+    return list.filter(function (m) { return m && m.id !== cur; }).slice(0, 6).map(function (m) {
+      return '<a class="btn" href="/view/' + encodeURIComponent(m.id) + "?tensor=" + encodeURIComponent(d.name) + '#scope-tensor">' + esc(m.name || m.id) + "</a>";
+    }).join("");
+  }
+  function readingHtml(d) {
+    var rd = d.reading;
+    if (!rd || typeof rd !== "object") return "";
+    var h = '<section class="reading"><h3>What this shape means</h3><div class="pcard"><div class="hl">' + esc(rd.headline || "") + "</div>";
+    if (rd.points && rd.points.length) h += '<ul class="pts">' + rd.points.map(function (t) { return "<li>" + esc(t) + "</li>"; }).join("") + "</ul>";
+    h += "</div>";
+    if (rd.legend && rd.legend.length) {
+      h += '<details class="shape-legend"><summary>How to read stripes, spikes and flat areas</summary><table>' +
+        rd.legend.map(function (r) {
+          return "<tr><td><b>" + esc(r.look) + "</b></td><td>" + esc(r.means) + (r.label ? " " + conf(r.label) : "") + "</td></tr>";
+        }).join("") + "</table></details>";
+    }
+    var ic = rd.if_changed, others = otherModels(d);
+    if (ic) {
+      h += '<div class="pcard"><div class="hl">If the model had been trained differently</div>' +
+        (ic.known ? '<p style="margin:.3rem 0 0">' + esc(ic.known) + " " + (ic.known_label ? conf(ic.known_label) : "") + "</p>" : "") +
+        (ic.unknown ? '<p style="margin:.4rem 0 0">' + esc(ic.unknown) + " " + (ic.unknown_label ? conf(ic.unknown_label) : "") + "</p>" : "") +
+        (others ? '<div class="muted small" style="margin-top:.5rem">Open this same tensor in:</div><div class="guide-actions">' + others + "</div>" : "") + "</div>";
+    }
+    return h + "</section>";
+  }
+
   /* ---- render -------------------------------------------------------------- */
   function render(d) {
     var gloss = d.glossary && typeof d.glossary === "object" ? d.glossary : null, role = d.role || {}, fmt = d.format || {};
@@ -179,6 +209,7 @@
     how.push('<p class="muted small" style="margin:.5rem 0 0">Each cell of the heatmap is a block of weights; hover it for the numbers. Colour bar and axes show real values and real row and column indices.</p>');
     h += '<section><h3>How to read this picture</h3><div class="how">' + how.join("") + "</div></section>";
 
+    h += readingHtml(d);
     var pats = d.patterns || [];
     h += "<section><h3>What stands out</h3>";
     if (pats.length) h += pats.map(function (p, i) { return patternCard(p, i, d, gloss); }).join("");

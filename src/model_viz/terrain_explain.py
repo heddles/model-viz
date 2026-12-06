@@ -52,6 +52,11 @@ def _p(x: float) -> str:
     return f"{x:.0f}%" if x >= 10 else f"{x:.1f}%"
 
 
+def _sp(x: float) -> str:
+    """Signed percent: +22% / -3.4%."""
+    return f"{x:+.0f}%" if abs(x) >= 10 else f"{x:+.1f}%"
+
+
 def _x(r: float) -> str:
     return f"{r:.0f}x" if r >= 10 else f"{r:.1f}x"
 
@@ -463,6 +468,106 @@ def _step_notables(summary: dict, by_layer: dict[int, dict]) -> list[dict]:
 
 # ---------------------------------------------------------------- main
 
+RIDGE_LAYER_THRESHOLD = 0.15   # decades above the layer's own median; the same cut the ridge summary uses
+
+
+def _chan(c0: int, c1: int) -> str:
+    return f"channel {c0}" if c0 == c1 else f"channels {c0}\u2013{c1}"
+
+
+def _channels(j0: int, j1: int, hidden: int, bins: int) -> tuple[int, int]:
+    """First and last channel (inclusive) of bins j0..j1, with the terrain's bin edges."""
+    return (j0 * hidden) // bins, max((j0 * hidden) // bins, ((j1 + 1) * hidden) // bins - 1)
+
+
+def shape_readout(terrain: dict) -> dict | None:
+    """This terrain's shape in plain numbers, so the picture can be tied to measured facts.
+
+    Pure measurement of the cached terrain, no tensors read. Each line is
+    ``{"kind", "text", "may_mean", "label", "guide"}``: ``text`` is the measurement of THIS model and
+    ``may_mean``/``label``/``guide`` come from explain.FEATURES (the reference), so nothing here is a claim the
+    reference does not make. Returns None when there is no terrain."""
+    heights = terrain.get("heights") or []
+    ids = [int(v) for v in terrain.get("layers") or []]
+    if not heights or not ids:
+        return None
+    h = np.asarray(heights, float)
+    L, B = h.shape
+    hidden = int(terrain.get("hidden") or B)
+    summary = terrain.get("summary") or {}
+    m = float(np.median(h))
+    row_med = np.median(h, axis=1)
+    lines: list[dict] = []
+
+    def add(kind: str, text: str, feature: str | None, meaning: bool = True) -> None:
+        """A measurement; the reference's reading and label ride along only when they apply to it."""
+        f = FEATURES.get(feature) if feature and meaning else None
+        lines.append({"kind": kind, "text": text, "may_mean": f["may_mean"] if f else "",
+                      "label": f["label"] if f else "", "guide": feature or ""})
+
+    depth = None
+    depth_meaning = False
+    if L >= 6:
+        parts = []
+        for name, idx in zip(("early", "middle", "late"), np.array_split(np.arange(L), 3)):
+            parts.append({"name": name, "layers": [ids[int(idx[0])], ids[int(idx[-1])]],
+                          "rel_pct": _pct(float(np.median(row_med[idx])) - m)})
+        hi = max(parts, key=lambda p: p["rel_pct"])
+        lo = min(parts, key=lambda p: p["rel_pct"])
+        gap = hi["rel_pct"] - lo["rel_pct"]
+        depth = {"parts": parts, "highest": hi["name"], "lowest": lo["name"], "gap_pct": gap}
+        if gap < 3.0:
+            txt = ("Weight size is almost the same through the depth: the early, middle and late thirds of the "
+                   f"layers are within {_p(gap)} of each other.")
+        else:
+            txt = (f"The {hi['name']} layers (layers {hi['layers'][0]}\u2013{hi['layers'][1]}) have the largest weights "
+                   f"({_sp(hi['rel_pct'])} against the model's median layer) and the {lo['name']} layers "
+                   f"(layers {lo['layers'][0]}\u2013{lo['layers'][1]}) the smallest ({_sp(lo['rel_pct'])}).")
+        # the reference's reading (later layers write into a larger residual stream) fits only a larger late third
+        depth_meaning = gap >= 3.0 and hi["name"] == "late"
+        add("depth_thirds", txt, "depth", meaning=depth_meaning)
+    trend = summary.get("depth_trend")
+    if isinstance(trend, (int, float)) and L > 1:
+        t = _pct(float(trend))
+        add("depth_trend", (f"Fitted from the first layer to the last, weight size {'grows' if t > 0 else 'shrinks'} "
+                            f"by {_p(t)}." if abs(t) >= TREND_PCT else
+                            f"No clear trend with depth: the fitted change from the first layer to the last is {_sp(t)}."),
+            "depth", meaning=t >= TREND_PCT and not depth_meaning)   # the same reading is not printed twice
+    i, j = np.unravel_index(int(np.argmax(h)), h.shape)
+    lo_c, hi_c = _channels(int(j), int(j), hidden, B)
+    times = 10.0 ** float(h[i, j] - m)
+    peak = {"layer": ids[int(i)], "channels": [lo_c, hi_c], "times_median": times}
+    add("peak", f"The tallest point is layer {ids[int(i)]}, {_chan(lo_c, hi_c)}: {_x(times)} the model's median RMS.",
+        None)
+    ridges = []
+    for r in (summary.get("ridges") or [])[:3]:
+        try:
+            a_, b_ = int(r["bins"][0]), int(r["bins"][1])
+            ex = np.median(h[:, a_:b_ + 1], axis=1) - row_med
+        except (KeyError, TypeError, ValueError, IndexError):
+            continue
+        n_in = int((ex >= RIDGE_LAYER_THRESHOLD).sum())
+        c0, c1 = _channels(a_, b_, hidden, B)
+        height = float(r.get("height") or 0.0)
+        ridges.append({"channels": [c0, c1], "layers_present": n_in, "of": L, "times_layer_median": 10.0 ** height})
+        add("ridge", f"{_chan(c0, c1).capitalize()} stand{'s' if c0 == c1 else ''} {_x(10.0 ** height)} above their layer's typical "
+                     f"weight size, and do{'es' if c0 == c1 else ''} so in {n_in} of {L} layers: a ridge.", "ridges")
+    if not ridges:
+        add("ridge", "No band of channels stands out across the layers: the surface is smooth in the channel "
+                     f"direction (no run of channels is more than {_x(10.0 ** RIDGE_LAYER_THRESHOLD)} its layer's typical size).",
+            "ridges")
+    st = (summary.get("steps") or [None])[0]
+    if st:
+        jump = _pct(float(st["jump"]))
+        add("step", f"The level jumps {'up' if jump > 0 else 'down'} by {_p(jump)} between layer {st['after_layer']} and "
+                    f"layer {st['before_layer']}.", "steps")
+    rough = summary.get("roughness")
+    if isinstance(rough, (int, float)):
+        add("roughness", f"Within a layer, cells typically sit about {_p(_pct(float(rough)))} (one standard deviation) "
+                         "from that layer's median.", "roughness")
+    return {"depth": depth, "peak": peak, "ridges": ridges, "lines": lines}
+
+
 def explain_terrain(terrain: dict, config: dict | None, rows: list[tuple[str, str, tuple]],
                     raw_config: dict | None) -> dict:
     heights = terrain.get("heights") or []
@@ -471,7 +576,7 @@ def explain_terrain(terrain: dict, config: dict | None, rows: list[tuple[str, st
         note = terrain.get("note") or "No terrain to explain."
         return {"overview": {"what": str(note), "reading": "", "why_flat": ""}, "scale": None,
                 "layers": [], "kinds_legend": {"mlp": [], "attention": [], "storage": []},
-                "notable": [], "norm_offset": 0}
+                "notable": [], "norm_offset": 0, "shape": None}
     h = np.asarray(heights, float)
     L, B = h.shape
     hidden = int(terrain.get("hidden") or 0)
@@ -569,4 +674,4 @@ def explain_terrain(terrain: dict, config: dict | None, rows: list[tuple[str, st
                                 f"factors (here about {float(np.median(gains)):.3g}), not weights "
                                 f"(here about {10.0 ** m:.3g}); the two are not on one physical scale.")
     return {"overview": overview, "scale": scale, "layers": layers, "kinds_legend": legend,
-            "notable": notes, "norm_offset": offset}
+            "notable": notes, "norm_offset": offset, "shape": shape_readout(terrain)}

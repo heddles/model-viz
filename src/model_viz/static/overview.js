@@ -180,7 +180,7 @@
         '" stroke-width="' + (t === 0 ? 1.5 : 1) + '"/>';
       g += svgText(pl - 8, y(t) + 4, t === 0 ? "0%" : fp(t), { anchor: "end", fill: t === 0 ? C.text : C.muted });
     });
-    g += svgText(12, MT + ph / 2, "vs model median", { anchor: "middle", rot: true, fill: C.faint });
+    g += svgText(12, MT + ph / 2, "weight size, % vs model median", { anchor: "middle", rot: true, fill: C.faint });
     g += hlBands(MT, ph);
     var band = "", up = [], dn = [];
     L.forEach(function (l) { up.push(geo.xc(l.i).toFixed(1) + "," + y(l.hi).toFixed(1)); dn.unshift(geo.xc(l.i).toFixed(1) + "," + y(l.lo).toFixed(1)); });
@@ -202,7 +202,7 @@
       var dx = anchor === "start" ? 8 : (anchor === "end" ? -8 : 0), ty = l.rel < 0 ? y(l.rel) + 18 : y(l.rel) - 10;
       lab += svgText(x + dx, ty, "layer " + l.id + ": " + fp(l.rel), { anchor: anchor, fill: C.text, size: 12, weight: 600 });
     });
-    wrap("ov-profile", H, g + band + line + dots + lab + xAxis(MT + ph + 2, "layer"));
+    wrap("ov-profile", H, g + band + line + dots + lab + xAxis(MT + ph + 2, "layer number (0 = input end)"));
   }
 
   /* ---- 2. layer types strip --------------------------------------------- */
@@ -280,11 +280,14 @@
       for (var e = Math.ceil(a); e <= b; e++) ticks.push(Math.pow(10, e));
       if (ticks.length < 3) { var e0 = Math.floor(a); [2, 5].forEach(function (m) { for (var q = e0; q <= Math.ceil(b); q++) { var t = m * Math.pow(10, q); if (Math.log10(t) >= a && Math.log10(t) <= b) ticks.push(t); } }); ticks.sort(function (p, q) { return p - q; }); }
     } else ticks = niceTicks(a, b, 4);
+    // enough decimals that neighbouring ticks never print alike ("1, 1, 1, 0.99, 0.99")
+    var dec = 0;
+    if (!logY && ticks.length > 1) { var stp = Math.abs(ticks[1] - ticks[0]); dec = stp > 0 ? Math.max(0, Math.min(6, Math.ceil(-Math.log10(stp)))) : 2; }
     ticks.forEach(function (t) {
       g += '<line x1="' + pl + '" x2="' + pr + '" y1="' + y(t).toFixed(1) + '" y2="' + y(t).toFixed(1) + '" stroke="' + C.grid + '"/>';
-      g += svgText(pl - 8, y(t) + 4, num(t, 2), { anchor: "end" });
+      g += svgText(pl - 8, y(t) + 4, logY ? num(t, 2) : t.toFixed(dec), { anchor: "end" });
     });
-    g += svgText(14, MT + ph / 2, logY ? "gain (log scale)" : "gain", { anchor: "middle", rot: true, fill: C.faint });
+    g += svgText(14, MT + ph / 2, logY ? "gain multiplier (log scale)" : "gain multiplier (1 = unchanged)", { anchor: "middle", rot: true, fill: C.faint });
     g += hlBands(MT, ph);
     var segs = [], cur = [];
     L.forEach(function (l) {
@@ -297,7 +300,7 @@
     vals.forEach(function (l) {
       g += '<circle cx="' + geo.xc(l.i).toFixed(1) + '" cy="' + y(l.norm).toFixed(1) + '" r="' + (s[l.id] ? 5 : 3.5) + '" fill="' + C.line + '" stroke="' + (s[l.id] ? C.warn : C.surface) + '" stroke-width="2"/>';
     });
-    wrap("ov-norms", H, g + xAxis(MT + ph + 2, "layer"));
+    wrap("ov-norms", H, g + xAxis(MT + ph + 2, "layer number (0 = input end)"));
   }
 
   /* ---- hover on the x-aligned charts ------------------------------------ */
@@ -524,6 +527,21 @@
     reading: "A point at 0% is as strong as the model's median layer. Above is stronger, below is weaker. The shaded band shows how much the channels inside that layer vary.",
     why_flat: "Weight sizes are usually very similar from layer to layer, so most of the line sits close to zero. The interesting parts are the few layers that leave that band."
   };
+  /* Measured shape of THIS model (server: /terrain/explain "shape"), next to the 3D terrain. */
+  var shapeEl = document.getElementById("ov-shape");
+  function renderShape() {
+    if (!shapeEl) return;
+    var sh = X && X.shape;
+    if (!sh || !sh.lines || !sh.lines.length) {
+      shapeEl.innerHTML = '<li class="muted">' + (explainState === "error" ? "The shape readout is not available." : "Measuring the shape of this model\u2026") + "</li>";
+      return;
+    }
+    shapeEl.innerHTML = sh.lines.map(function (l) {
+      var meaning = l.may_mean ? '<div class="muted small">May mean: ' + esc(l.may_mean) + " " + conf(l.label) +
+        (l.guide ? ' <a href="/guide#' + esc(l.guide) + '">More</a>' : "") + "</div>" : "";
+      return "<li>" + esc(l.text) + meaning + "</li>";
+    }).join("");
+  }
   function renderPanel() {
     if (!panelBody) return;
     var ov = (X && X.overview) || FALLBACK, h = '<h2 class="title">What you\'re looking at</h2>';
@@ -586,6 +604,7 @@
     build();
     if (hasData()) { renderCharts(); }
     renderPanel();
+    renderShape();
   }
   function eta(secs) { return secs < 90 ? Math.max(1, Math.round(secs)) + " s" : Math.round(secs / 60) + " min"; }
   var polling = true;
