@@ -248,18 +248,39 @@ def partial_pearson(x: Sequence[float], y: Sequence[float], z: Sequence[float]) 
     return pearson(res[0], res[1])
 
 
-def ids_for_paths(files: Iterable[Path]) -> dict[str, Path]:
-    """id -> file: stem if unique among files and not equal to any file name, else full name."""
+def ids_for_paths(files: Iterable[Path], root: Path | None = None) -> dict[str, Path]:
+    """id -> file.
+
+    Files directly in ``root`` (all files when ``root`` is None): the stem if unique among them and not
+    equal to any file name, else the full name. A file in a subdirectory of ``root`` (one model per
+    directory, as Hugging Face lays them out) is the directory name when it is alone there, else
+    ``dir~stem``; a clash with an earlier id appends ``~2``, ``~3``... Ids are never used to build paths."""
     files = list(files)
-    names = {p.name for p in files}
+    top = [p for p in files if root is None or p.parent == root]
+    sub = [p for p in files if root is not None and p.parent != root]
+    names = {p.name for p in top}
     counts: dict[str, int] = {}
-    for p in files:
+    for p in top:
         counts[model_stem(p)] = counts.get(model_stem(p), 0) + 1
-    return {(model_stem(p) if counts[model_stem(p)] == 1 and model_stem(p) not in names else p.name): p for p in files}
+    ids = {(model_stem(p) if counts[model_stem(p)] == 1 and model_stem(p) not in names else p.name): p for p in top}
+    taken = set(ids) | names
+    by_dir: dict[Path, list[Path]] = {}
+    for p in sub:
+        by_dir.setdefault(p.parent, []).append(p)
+    for d in sorted(by_dir, key=lambda q: q.name):
+        group = sorted(by_dir[d], key=lambda q: q.name)
+        for p in group:
+            base = d.name if len(group) == 1 else f"{d.name}~{model_stem(p)}"
+            cand, n = base, 2
+            while cand in taken:
+                cand, n = f"{base}~{n}", n + 1
+            ids[cand] = p
+            taken.add(cand)
+    return ids
 
 
-def correlations(models: Iterable[Path], benchmarks: dict[str, dict[str, float]]) -> list[dict]:
-    ids = ids_for_paths(sorted(models, key=lambda q: q.name))
+def correlations(models: Iterable[Path], benchmarks: dict[str, dict[str, float]], root: Path | None = None) -> list[dict]:
+    ids = ids_for_paths(sorted(models, key=lambda q: q.name), root)
     paths = {i: p for i, p in ids.items() if i in benchmarks}
     desc: dict[str, dict[str, float]] = {}
     params: dict[str, int] = {}
@@ -335,8 +356,8 @@ def mantel_test(dx: np.ndarray, dy: np.ndarray, permutations: int = MANTEL_PERMU
 MANTEL_MIN_MODELS = 4
 
 
-def mantel_rows(models: Iterable[Path], benchmarks: dict[str, dict[str, float]]) -> list[dict]:
-    ids = ids_for_paths(sorted(models, key=lambda q: q.name))
+def mantel_rows(models: Iterable[Path], benchmarks: dict[str, dict[str, float]], root: Path | None = None) -> list[dict]:
+    ids = ids_for_paths(sorted(models, key=lambda q: q.name), root)
     vecs: dict[str, np.ndarray] = {}
     for stem, p in ids.items():
         if stem not in benchmarks or not benchmarks[stem]:

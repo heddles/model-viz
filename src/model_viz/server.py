@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from model_viz.sharded import is_index, model_stem, path_signature, referenced_names
+from model_viz.sharded import is_index, model_stem, path_signature, referenced_names, referenced_paths
 from model_viz.render import SIZE, render_png
 from model_viz.fingerprint import classify, model_distances, model_fingerprint
 from model_viz.diskcache import DiskCache, default_cache_dir, finite
@@ -37,31 +37,51 @@ from model_viz.readers import (
 )
 from model_viz.guide import guide_example
 from model_viz.catalog import build_catalog, model_config
+from model_viz.names import names_for_ids
 from model_viz.tensor_inspect import inspect_tensor
 from model_viz.viewer import render_guide, render_compare, render_error_page, render_index, render_model
 
 
-def list_models(models_dir: Path) -> list[Path]:
-    """Sorted regular *.safetensors / *.gguf files directly inside models_dir (no symlinks)."""
+MAX_MODEL_DIRS = 256
+
+
+def _checkpoints_in(directory: Path) -> list[Path]:
+    """Sorted regular *.safetensors / *.gguf files and shard indexes directly in ``directory`` (no symlinks)."""
     out = []
     try:
-        entries = sorted(Path(models_dir).iterdir())
+        entries = sorted(Path(directory).iterdir())
     except OSError:
         return []
     for p in entries:
         if (p.suffix in (".safetensors", ".gguf") or is_index(p)) and p.is_file() and not p.is_symlink():
             out.append(p)
+    return out
+
+
+def list_models(models_dir: Path) -> list[Path]:
+    """The checkpoints directly inside models_dir, then those inside each of its subdirectories (one level;
+    no symlinks, no dot-directories), so ``models/qwen-3b/*.safetensors`` is one hosted model. A shard that
+    an index names (in any scanned directory, also as ``tensors/x.safetensors``) is part of that model and not
+    listed on its own."""
+    found = _checkpoints_in(models_dir)
+    try:
+        subs = [p for p in sorted(Path(models_dir).iterdir())
+                if p.is_dir() and not p.is_symlink() and not p.name.startswith(".")]
+    except OSError:
+        subs = []
+    for d in subs[:MAX_MODEL_DIRS]:
+        found.extend(_checkpoints_in(d))
     hidden: set[str] = set()
-    for p in out:
+    for p in found:
         if is_index(p):
-            hidden |= referenced_names(p)
-    return [p for p in out if p.name not in hidden]
+            hidden |= referenced_paths(p)
+    return [p for p in found if os.path.normpath(p) not in hidden]
 
 
 def assign_ids(models_dir: Path) -> dict[str, Path]:
     """Map id -> file. Id is the stem when unique and not equal to any listed
     filename; otherwise the full filename. Depends only on directory contents."""
-    return ids_for_paths(list_models(models_dir))
+    return ids_for_paths(list_models(models_dir), Path(models_dir))
 
 
 def resolve(models_dir: Path, model_id: str) -> Path | None:
@@ -143,20 +163,51 @@ def _full_entry(server, mid: str, p: Path) -> dict:
     return e
 
 
+def model_names(models_dir: Path) -> dict[str, str]:
+    """id -> display name for every hosted model (config.yaml / config.json, else the id)."""
+    return names_for_ids(assign_ids(models_dir))
+
+
 def model_entries(server) -> list[dict]:
-    """One /api/models entry per listed file (id, format, tensor_count/error, tensor_error_count)."""
-    return [_full_entry(server, mid, p) for mid, p in assign_ids(server.models_dir).items()]
+    """One /api/models entry per listed file (id, name, format, tensor_count/error, tensor_error_count)."""
+    ids = assign_ids(server.models_dir)
+    names = names_for_ids(ids)
+    out = []
+    for mid, p in ids.items():
+        e = _full_entry(server, mid, p)
+        e["name"] = names[mid]
+        out.append(e)
+    return out
+
+
+def _cached_tensor_error_count(server, path: Path) -> int:
+    """Tensor errors already known from a finished statistics pass (memory or disk cache); 0 when not
+    computed yet. Never reads the weights, so the model list stays fast on a cold cache."""
+    try:
+        key = (str(path.resolve()), path_signature(path))
+        rows = server.stats_cache.get(key)
+        if rows is None:
+            rows = server.disk.get("stats", key)
+    except (ValueError, OSError):
+        return 0
+    return sum(1 for r in rows if r.get("error")) if isinstance(rows, list) else 0
 
 
 def view_entries(server) -> list[dict]:
-    """One entry per listed file for /view, keyed by assign_ids ids so links resolve."""
+    """One entry per listed file for /view, keyed by assign_ids ids so links resolve. Header-only: listing
+    the models must not wait for statistics of every tensor of every model."""
+    ids = assign_ids(server.models_dir)
+    names = names_for_ids(ids)
     out = []
-    for e in model_entries(server):
-        v = {"id": e["id"]}
+    for mid, p in ids.items():
+        e = _entry(mid, p)
+        v = {"id": mid, "name": names[mid]}
         if "error" in e:
             v["error"] = e["error"]
-        elif e.get("tensor_error_count"):
-            v["tensor_error_count"] = e["tensor_error_count"]
+        else:
+            n = _cached_tensor_error_count(server, p)
+            if n:
+                v["tensor_error_count"] = n
         out.append(v)
     return out
 
@@ -167,6 +218,7 @@ def h_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
     e = _full_entry(handler.server, mid, path)
     if "error" in e:
         raise ApiError(422, e["error"])
+    e["name"] = model_names(handler.server.models_dir).get(mid, mid)
     return 200, e
 
 
@@ -327,6 +379,11 @@ def h_root(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 302, Redirect("/view")
 
 
+def _choices(server) -> list[tuple[str, str]]:
+    """(id, display name) of every readable hosted model, for the model switchers."""
+    return [(e["id"], e["name"]) for e in view_entries(server) if e.get("error") is None]
+
+
 def h_view(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, HtmlBody(render_index(view_entries(handler.server)))
 
@@ -347,7 +404,9 @@ def h_compare(handler: "Handler", m: re.Match) -> tuple[int, object]:
         if not v or resolve(handler.server.models_dir, v) is None:
             return 404, HtmlBody(render_error_page("Unknown model", f"{name}={v!r}"))
         ids[name] = v
-    return 200, HtmlBody(render_compare(ids["a"], ids["b"]))
+    names = model_names(handler.server.models_dir)
+    choices = _choices(handler.server)
+    return 200, HtmlBody(render_compare(ids["a"], ids["b"], names, choices))
 
 
 VIEW_SYNC_ELEMENTS = 16_000_000  # larger models never block the page on the terrain
@@ -412,7 +471,8 @@ def h_view_model(handler: "Handler", m: re.Match) -> tuple[int, object]:
         catalog = _catalog_payload(handler.server, mid, path, None)
     except (ApiError, ValueError, OSError):
         catalog = None  # the page falls back to a catalog built from the header rows
-    return 200, HtmlBody(render_model(mid, rows, layer, terrain, catalog))
+    names = model_names(handler.server.models_dir)
+    return 200, HtmlBody(render_model(mid, rows, layer, terrain, catalog, names.get(mid), _choices(handler.server)))
 
 
 def h_terrain(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -595,7 +655,7 @@ def h_correlation(handler: "Handler", m: re.Match) -> tuple[int, object]:
     res = read_benchmarks(d)
     if res.reason:
         handler.resp_headers["X-Benchmarks-Warning"] = res.reason
-    return 200, correlations(list_models(d), res.data)
+    return 200, correlations(list_models(d), res.data, d)
 
 
 def h_mantel(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -603,7 +663,7 @@ def h_mantel(handler: "Handler", m: re.Match) -> tuple[int, object]:
     res = read_benchmarks(d)
     if res.reason:
         handler.resp_headers["X-Benchmarks-Warning"] = res.reason
-    return 200, mantel_rows(list_models(d), res.data)
+    return 200, mantel_rows(list_models(d), res.data, d)
 
 
 def h_render(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -688,7 +748,7 @@ def _catalog_payload(server, mid: str, path: Path, layer: int | None = None) -> 
     describe = roles.describe_model(config, fmt_desc, len(rows))
     if not describe.get("title"):
         describe["title"] = mid
-    return {"model": {"id": mid, "format": fmt, "tensor_count": len(rows), "config": config,
+    return {"model": {"id": mid, "name": model_names(server.models_dir).get(mid, mid), "format": fmt, "tensor_count": len(rows), "config": config,
                       "describe": describe}, **cat}
 
 
@@ -754,7 +814,8 @@ STATIC_DIR = Path(__file__).parent / "static"
 _JS = b"application/javascript; charset=utf-8"
 _CSS = b"text/css; charset=utf-8"
 STATIC_FILES = {"viewer.js": _JS, "terrain.js": _JS, "model.js": _JS, "common.js": _JS, "heatmap.js": _JS,
-                "panel.js": _JS, "explorer.js": _JS, "index.js": _JS, "overview.js": _JS, "app.css": _CSS}
+                "panel.js": _JS, "explorer.js": _JS, "index.js": _JS, "overview.js": _JS, "switcher.js": _JS,
+                "app.css": _CSS}
 
 
 def h_static(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -794,7 +855,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
     ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
     ("GET", re.compile(r"^/api/analysis/terrain-diff$"), h_terrain_diff),
-    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js|common\.js|heatmap\.js|panel\.js|explorer\.js|index\.js|overview\.js|app\.css)$"), h_static),
+    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js|common\.js|heatmap\.js|panel\.js|explorer\.js|index\.js|overview\.js|switcher\.js|app\.css)$"), h_static),
 ]
 
 

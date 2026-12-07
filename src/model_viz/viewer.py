@@ -31,7 +31,7 @@ def _head(title: str, current: str = "", bar: str = "") -> str:
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
         f"<title>{html.escape(title)}</title>\n"
         f"<style>{_INLINE}</style>\n"
-        '<link rel="stylesheet" href="/static/app.css">\n</head>\n<body>\n'
+        '<link rel="stylesheet" href="/static/app.css">\n<script src="/static/switcher.js" defer></script>\n</head>\n<body>\n'
         + (bar or f'<header class="topbar"><a class="brand" href="/view">model-viz</a>{_nav(current)}</header>\n')
     )
 
@@ -59,14 +59,44 @@ def _explain_p(fid: str, cls: str) -> str:
             f'{_label(f["label"])} <a href="/guide#{fid}">What this means</a></p>\n')
 
 
-def render_compare(a_id: str, b_id: str) -> str:
+def _label_of(names: dict | None, mid: str) -> str:
+    n = (names or {}).get(mid)
+    return n if isinstance(n, str) and n else mid
+
+
+def _options(choices: list[tuple[str, str]], selected: str) -> str:
+    return "".join(
+        f'<option value="{html.escape(i, quote=True)}"{" selected" if i == selected else ""}>{html.escape(n)}</option>'
+        for i, n in choices)
+
+
+def _model_switch(current: str, choices: list[tuple[str, str]] | None) -> str:
+    """A select that opens another hosted model's page (switcher.js); nothing when there is no other model."""
+    if not choices or len(choices) < 2:
+        return ""
+    return ('<label class="switcher">Model <select class="model-switch" data-switch="model" '
+            f'aria-label="Switch model">{_options(choices, current)}</select></label>')
+
+
+def render_compare(a_id: str, b_id: str, names: dict | None = None,
+                   choices: list[tuple[str, str]] | None = None) -> str:
     e = html.escape
+    an, bn = _label_of(names, a_id), _label_of(names, b_id)
+    pick = ""
+    if choices and len(choices) >= 2:
+        pick = (
+            '<form action="/compare" method="get" class="row compare-pick" id="compare-pick">\n'
+            f'<label>A <select name="a" data-switch="a" aria-label="Model A">{_options(choices, a_id)}</select></label>\n'
+            '<button type="button" id="compare-swap" title="Swap A and B" aria-label="Swap A and B">\u21c4</button>\n'
+            f'<label>B <select name="b" data-switch="b" aria-label="Model B">{_options(choices, b_id)}</select></label>\n'
+            '<button type="submit">Compare</button>\n</form>\n')
     body = (
-        f"<h1>Compare {e(a_id)} vs {e(b_id)}</h1>\n"
+        f"<h1>Compare {e(an)} vs {e(bn)}</h1>\n"
         '<p><a href="/view">Back to models</a></p>\n'
+        + pick +
         '<div class="compare">\n'
-        + _terrain_canvas(a_id, "terrain-a", a_id, "cmp") + "\n"
-        + _terrain_canvas(b_id, "terrain-b", b_id, "cmp")
+        + _terrain_canvas(a_id, "terrain-a", an, "cmp") + "\n"
+        + _terrain_canvas(b_id, "terrain-b", bn, "cmp")
         + "\n</div>\n"
         + '<section id="terrain-diff" data-diff-url="'
         + e("/api/analysis/terrain-diff?a=" + quote(a_id, safe="") + "&b=" + quote(b_id, safe=""), quote=True)
@@ -86,14 +116,16 @@ def render_compare(a_id: str, b_id: str) -> str:
         '<noscript>Enable JavaScript for the terrains.</noscript>\n'
         '<script src="/static/terrain.js" defer></script>'
     )
-    return _page(f"Compare {a_id} vs {b_id} - model-viz", body, "compare")
+    return _page(f"Compare {an} vs {bn} - model-viz", body, "compare")
 
 
 def _item(e: dict) -> str:
     i = e["id"]
+    label = _label_of({i: e.get("name")}, i)
+    ident = f' <span class="model-id muted small">{html.escape(i)}</span>' if label != i else ""
     q = html.escape(quote(i, safe=""), quote=True)
     if e.get("error") is not None:
-        return (f'<li>{html.escape(i)} '
+        return (f'<li>{html.escape(label)}{ident} '
                 f'<span class="unreadable">(unreadable: {html.escape(str(e["error"]))})</span></li>')
     n = e.get("tensor_error_count") or 0
     extra = f' <span class="tensor-errors">({n} tensor error{"s" if n != 1 else ""})</span>' if n > 0 else ""
@@ -104,7 +136,7 @@ def _item(e: dict) -> str:
         meta.append(f'<span class="chip">{int(e["tensor_count"]):,} tensors</span>')
     chips = f'<div class="chips">{"".join(meta)}</div>' if meta else ""
     return (f'<li class="model-card" data-model-id="{html.escape(i, quote=True)}">'
-            f'<a href="/view/{q}">{html.escape(i)}</a>{extra}{chips}</li>')
+            f'<a href="/view/{q}">{html.escape(label)}</a>{ident}{extra}{chips}</li>')
 
 
 def render_index(entries: list[dict]) -> str:
@@ -118,11 +150,9 @@ def render_index(entries: list[dict]) -> str:
     else:
         body = "<p>No models found.</p>"
     ok = [e["id"] for e in entries if e.get("error") is None]
+    labels = {e["id"]: _label_of({e["id"]: e.get("name")}, e["id"]) for e in entries}
     if len(ok) >= 2:
-        opt = lambda sel: "".join(  # noqa: E731
-            f'<option value="{html.escape(i, quote=True)}"{" selected" if i == sel else ""}>{html.escape(i)}</option>'
-            for i in ok
-        )
+        opt = lambda sel: _options([(i, labels[i]) for i in ok], sel)  # noqa: E731
         body += (
             '\n<section id="compare" class="card"><h2>Compare two models</h2>\n'
             '<form action="/compare" method="get" class="row">\n'
@@ -130,7 +160,7 @@ def render_index(entries: list[dict]) -> str:
             f'<label>B <select name="b">{opt(ok[1])}</select></label>\n'
             '<button type="submit">Compare</button>\n</form>\n'
             f'<p><a href="/compare?a={quote(ok[0], safe="")}&amp;b={quote(ok[1], safe="")}">'
-            f"Compare {html.escape(ok[0])} and {html.escape(ok[1])}</a></p></section>"
+            f"Compare {html.escape(labels[ok[0]])} and {html.escape(labels[ok[1]])}</a></p></section>"
         )
     return _page(
         "model-viz",
@@ -423,7 +453,8 @@ def _gallery(model_id: str, rows: list[dict]) -> str:
 
 
 def render_model(model_id: str, rows: list[dict], layer: int | None = None, terrain: dict | None = None,
-                 catalog: dict | None = None) -> str:
+                 catalog: dict | None = None, name: str | None = None,
+                 choices: list[tuple[str, str]] | None = None) -> str:
     """Render the explorer page for one model.
 
     ``catalog`` is the compact catalog (``model_viz.catalog.build_catalog``); when omitted a
@@ -438,13 +469,14 @@ def render_model(model_id: str, rows: list[dict], layer: int | None = None, terr
         cat = _filter_catalog(cat, layer)
     model = cat.get("model") if isinstance(cat.get("model"), dict) else {}
     desc = model.get("describe") if isinstance(model.get("describe"), dict) else {}
-    title = str(desc.get("title") or model_id)
+    title = name if isinstance(name, str) and name else str(desc.get("title") or model_id)
     facts = [f for f in desc.get("facts", []) if isinstance(f, (list, tuple)) and len(f) == 2]
     chips = "".join(f'<span class="chip"><span class="k">{e(str(k))}</span> {e(str(v))}</span>' for k, v in facts)
     sub = f" – Layer {int(layer)}" if layer is not None else ""
     bar = (
         f'<header class="topbar"><a class="brand" href="/view">model-viz</a>'
-        f'<div class="model-head"><h1>{e(title)}{sub}</h1><div class="chips">{chips}</div></div>{_nav()}</header>\n'
+        f'<div class="model-head"><h1>{e(title)}{sub}</h1><div class="chips">{chips}</div></div>'
+        f'{_model_switch(model_id, choices)}{_nav()}</header>\n'
     )
     parts: list[str] = []
     if layer is not None:
@@ -503,7 +535,7 @@ def render_model(model_id: str, rows: list[dict], layer: int | None = None, terr
     parts.append(_overview(model_id, render_findings(terrain, model_id) if rows else ""))
     scripts = ["common.js"] + (["viewer.js", "heatmap.js", "panel.js", "explorer.js"] if rows else []) + ["terrain.js", "overview.js"]
     parts.append("".join(f'<script src="/static/{n}" defer></script>\n' for n in scripts))
-    return (_head(f"{model_id} - model-viz", "", bar) + '<main class="page wide">\n' + "\n".join(parts)
+    return (_head(f"{title} - model-viz", "", bar) + '<main class="page wide">\n' + "\n".join(parts)
             + "\n</main>\n</body>\n</html>\n")
 
 
