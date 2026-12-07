@@ -2,12 +2,28 @@
 
 Visualize the shape of AI models from their model files, then ask whether shape predicts capability.
 
+![Interactive 3D weight terrain of Qwen2.5-3B-Instruct](docs/assets/terrain-3d-orbit.gif)
+
 Runs on a server. It will:
 
 1. **Read** model files (safetensors first, then GGUF). Tensors are streamed or memory-mapped one at a time, so a model larger than RAM can still be read.
 2. **Extract** the shape from the parameters themselves, not just the architecture config: per-tensor statistics (norms, spectrum and effective rank, sparsity, outliers) and how they vary across layers and components, alongside layer count, hidden size, heads and parameter counts.
 3. **Render** a 3D shape of the model from those measurements.
 4. **Analyze** how shape relates to capability: join shapes with benchmark results and look for correlations.
+
+## UI Overview
+
+### Whole-model terrain (`Qwen2.5-3B-Instruct`)
+
+Zoom out across all layers and hidden channels in an interactive 3D WebGL terrain with projected axes, median RMS reference frame, and persistent channel ridges.
+
+![Whole-model 3D terrain UI with Qwen2.5-3B-Instruct loaded](docs/assets/ui-whole-model.png)
+
+### Layer & tensor inspector (`self_attn.q_proj`)
+
+Zoom in on any individual tensor to inspect its 2D heatmap or 3D surface alongside on-demand spectral diagnostics (effective rank, HTSR power-law exponent α), per-head or neuron breakdowns, quantization risk, and pinned outlier spikes.
+
+![Layer inspector UI showing Qwen2.5-3B-Instruct q_proj spectral metrics and outlier pins](docs/assets/ui-layer-inspector.png)
 
 ## Development
 
