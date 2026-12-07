@@ -463,3 +463,13 @@ def test_page_size_70k_tensors():
             for l in range(90) for e in range(256) for p in ("gate_proj", "up_proj", "down_proj")][:70_000]
     page = render_model("big", rows)
     assert len(page.encode()) < 400_000 and "render.png" in page
+
+
+def test_compare_link_toggle_and_script():
+    from model_viz.viewer import render_compare
+    page = render_compare("a", "b")
+    assert 'id="cmp-link" checked' in page and 'id="cmp-link-note"' in page
+    assert page.count('data-group="cmp"') == 2 and "/static/terrain.js" in page
+    import pathlib
+    js = (pathlib.Path(__file__).parent.parent / "src/model_viz/static/terrain.js").read_text()
+    assert "linkPair(" in js and "setView" in js and "setMarker" in js

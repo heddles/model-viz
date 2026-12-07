@@ -64,6 +64,9 @@ def render_compare(a_id: str, b_id: str) -> str:
     body = (
         f"<h1>Compare {e(a_id)} vs {e(b_id)}</h1>\n"
         '<p><a href="/view">Back to models</a></p>\n'
+        '<p class="link-views"><label><input type="checkbox" id="cmp-link" checked> '
+        'Link the two views: rotate and zoom together, and point at one cell to see it on both '
+        'with the exact difference</label><span id="cmp-link-note" class="muted"></span></p>\n'
         '<div class="compare">\n'
         + _terrain_canvas(a_id, "terrain-a", a_id, "cmp") + "\n"
         + _terrain_canvas(b_id, "terrain-b", b_id, "cmp")
