@@ -143,7 +143,7 @@ table.nums td:first-child { color: var(--muted); } table.nums td:last-child { te
 .findings li { padding: .35rem 0; border-bottom: 1px solid var(--line); }
 .may-mean { color: var(--muted); }
 .note { color: var(--muted); }
-.terrain-fig { margin: .6rem 0; background: #fff; color: #222; border-radius: 10px; padding: .5rem; display: inline-block; max-width: 100%; }
+.terrain-fig { position: relative; margin: .6rem 0; background: #fff; color: #222; border-radius: 10px; padding: .5rem; display: inline-block; max-width: 100%; }
 .terrain-fig figcaption { color: #444; font-size: .85rem; padding: .3rem .3rem 0; }
 canvas.terrain-gl { display: block; max-width: 100%; height: auto; background: #fff; border-radius: 6px; touch-action: none; cursor: grab; }
 .compare { display: flex; gap: 1rem; flex-wrap: wrap; }
@@ -200,3 +200,12 @@ canvas.terrain-gl[data-theme=dark] { background: var(--panel); }
 details.raw-findings { margin-top: 1.4rem; border-top: 1px solid var(--line); padding-top: .8rem; }
 details.raw-findings > summary { cursor: pointer; color: var(--muted); font-size: .85rem; text-transform: uppercase; letter-spacing: .08em; }
 @media (max-width: 1100px) { .ov-grid { grid-template-columns: 1fr; } .ov-panel { position: static; max-height: none; } }
+
+.terrain-tip { position: absolute; z-index: 5; max-width: 19rem; padding: .35rem .55rem; border-radius: 6px; background: #1f1b24; color: #fff;
+  font-size: .8rem; line-height: 1.35; pointer-events: none; box-shadow: 0 2px 8px rgba(0, 0, 0, .3); }
+.terrain-tip[hidden] { display: none; }
+.terrain-tip .tip-where { font-weight: 600; }
+.terrain-fig.dark .terrain-tip { background: #e8e6ea; color: #17151a; }
+.terrain-hint { font-size: .75rem; margin: .2rem .3rem 0; color: #555; }
+.terrain-fig.dark .terrain-hint { color: var(--muted); }
+canvas.terrain-gl:focus-visible { outline: 3px solid #7b4fa6; outline-offset: 2px; }

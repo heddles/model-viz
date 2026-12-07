@@ -463,3 +463,29 @@ def test_page_size_70k_tensors():
             for l in range(90) for e in range(256) for p in ("gate_proj", "up_proj", "down_proj")][:70_000]
     page = render_model("big", rows)
     assert len(page.encode()) < 400_000 and "render.png" in page
+
+
+def test_terrain_tooltip_touch_keyboard_hooks():
+    import pathlib
+    root = pathlib.Path(__file__).parent.parent / "src/model_viz/static"
+    js, css = (root / "terrain.js").read_text(), (root / "app.css").read_text()
+    for needle in ("terrain-tip", "onTap", "ArrowRight", "Escape", "pointerType", "times this model"):
+        assert needle in js, needle
+    assert ".terrain-tip" in css and "canvas.terrain-gl:focus-visible" in css
+
+
+def test_terrain_interaction_in_node():
+    """Drive terrain.js with a fake DOM/WebGL: hover tooltip, keyboard, tap, pinch, drag."""
+    import pathlib
+    import shutil
+    import subprocess
+    import pytest
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    here = pathlib.Path(__file__).parent
+    r = subprocess.run([node, str(here / "js/terrain_interaction.js"),
+                        str(here.parent / "src/model_viz/static/terrain.js")],
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "ALL OK" in r.stdout
