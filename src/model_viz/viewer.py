@@ -530,6 +530,7 @@ def render_model(model_id: str, rows: list[dict], layer: int | None = None, terr
             '<label id="color-wrap">Colour by <select id="color-by"><option value="mean">Average (signed)</option>'
             '<option value="rms">Size (RMS)</option><option value="maxabs">Peak |w|</option></select></label>'
             '<label class="check" id="compress-wrap"><input type="checkbox" id="compress"> Compress extremes</label>'
+            '<label class="check" id="pins-wrap" hidden><input type="checkbox" id="pins-toggle" checked> Pin outliers</label>'
             '<canvas id="legend" width="320" height="50" aria-label="Colour bar"></canvas></div>'
             '<p class="small view-help"><strong>What it shows:</strong> the tensor as a grid of weights. Across: columns (the '
             'features the layer reads). Down: rows (the features it writes). Each cell is a block of weights; colour is '
@@ -590,7 +591,7 @@ def render_model(model_id: str, rows: list[dict], layer: int | None = None, terr
             + banner + "\n".join(inspector) + "</section>\n")
     else:
         tensor_band = "\n".join(inspector) + "\n"   # "No tensors." for a model with none
-    scripts = ["common.js", "switcher.js", "scope.js"] + (["viewer.js", "heatmap.js", "panel.js", "explorer.js"] if rows else []) + ["terrain.js", "overview.js"]
+    scripts = ["common.js", "switcher.js", "scope.js"] + (["viewer.js", "heatmap.js", "panel.js", "insights.js", "explorer.js"] if rows else []) + ["terrain.js", "overview.js"]
     script_tags = "".join(f'<script src="/static/{n}" defer></script>\n' for n in scripts)
     choices_json = _json_script([{"id": i, "name": n} for i, n in (choices or [])])
     return (_head(f"{title} - model-viz", "", bar) + _scope_bar(now) + '<main class="page wide">\n'
@@ -802,6 +803,24 @@ def render_guide() -> str:
         + "".join(f"<li>{_label(k)}: {e(LABEL_DEFS[k])}</li>\n" for k in LABELS)
         + "</ul></section>\n"
         + "".join(_guide_section(fid) for fid in FEATURES)
+        + (
+            '<section id="tensor-insights"><h2>Reading one tensor</h2>\n'
+            "<p>The inspector explains a single weight matrix in four cards. Everything is computed from the weights alone and "
+            "describes this tensor, not what the model does; large is not the same as important.</p>\n<ol>\n"
+            "<li><strong>What this tensor does.</strong> Which unit a row, a column, a stripe and a band stand for: attention "
+            "heads (Elhage et al. 2021), feed-forward key neurons and value vectors (Geva et al. 2021), residual-stream channels, tokens.</li>\n"
+            "<li><strong>Spectral health and capacity.</strong> The singular values of the matrix: effective rank (how many "
+            "independent directions it really uses), the tail exponent alpha, and how many directions stand above the noise a random "
+            "matrix of the same scale would show (Martin and Mahoney 2021). Alpha is an estimate, meant for comparing layers and models "
+            "within one family.</li>\n"
+            "<li><strong>Structure breakdown.</strong> Weight size per attention head, per feed-forward neuron and per residual channel, "
+            "or the outlier channels of a norm gain.</li>\n"
+            "<li><strong>Outliers, super-weights and quantization risk.</strong> The largest single weights with their exact "
+            "[row, col], pinned on the heatmap; a super-weight candidate in a down projection (Yu et al. 2024); a clipping-risk heuristic "
+            "for INT4 and INT8 (Dettmers et al. 2022); and the weight histogram against a bell curve.</li>\n</ol>\n"
+            "<p>Confidence labels are the same three as above. Thresholds, formulas and limits are in <code>docs/weight-insights.md</code> "
+            "in the repository.</p></section>\n"
+        )
         + "<section><h2>Examples</h2>\n" + figs + "\n</section>\n"
         '<noscript>Enable JavaScript for the terrains.</noscript>\n'
         '<script src="/static/terrain.js" defer></script>'

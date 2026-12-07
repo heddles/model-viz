@@ -94,6 +94,35 @@
     groups2d(g, d, o);
     strips(g, d, o);
     drawHighlight(g, d, o);
+    drawPins(g, d, o);
+  }
+
+  // Outlier pins from the insight cards: a ring and crosshair at the exact [row, col] of each spike, numbered like the
+  // card's list, with ticks on the axes so the coordinates can be read off. S.pins = [{row, col, tag, active}].
+  function drawPins(g, d, o) {
+    var pins = S.pins;
+    if (!pins || !pins.length || S.pinsOn === false) return;
+    g.save();
+    pins.forEach(function (p, pi) {
+      if (p.row >= o.R || p.col >= o.C) return;
+      var x = o.padL + (p.col + .5) / o.C * o.plotW, y = o.padT + (p.row + .5) / o.R * o.plotH, r = p.active ? 11 : 8;
+      g.lineWidth = 3; g.strokeStyle = "rgba(0,0,0,.65)";
+      g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.stroke();
+      g.lineWidth = 1.6; g.strokeStyle = p.active ? "#ffd166" : "#ff4fa3";
+      g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2);
+      g.moveTo(x - r - 5, y); g.lineTo(x - r + 3, y); g.moveTo(x + r - 3, y); g.lineTo(x + r + 5, y);
+      g.moveTo(x, y - r - 5); g.lineTo(x, y - r + 3); g.moveTo(x, y + r - 3); g.lineTo(x, y + r + 5);
+      g.stroke();
+      // axis ticks: where this pin sits along the columns (top) and the rows (left)
+      g.fillStyle = p.active ? "#ffd166" : "#ff4fa3";
+      g.fillRect(Math.round(x) - 1, o.padT - 6, 3, 6); g.fillRect(o.padL - 6, Math.round(y) - 1, 6, 3);
+      var left = pi % 2 === 1;   // tags alternate sides so neighbouring pins stay readable
+      var tx = left ? Math.max(o.padL + 2, x - r - 3) : Math.min(o.padL + o.plotW - 10, x + r + 3), ty = Math.max(o.padT + 10, y - r - 2);
+      g.font = "bold 11px system-ui, sans-serif"; g.textAlign = left ? "right" : "left"; g.textBaseline = "alphabetic";
+      g.lineWidth = 3; g.strokeStyle = "rgba(0,0,0,.8)"; g.strokeText(p.tag, tx, ty);
+      g.fillStyle = "#fff"; g.fillText(p.tag, tx, ty);
+    });
+    g.restore();
   }
 
   function axes2d(g, d, o) {
@@ -380,6 +409,7 @@
   MV.on("error", function (e) { statusEl.textContent = "Could not load this tensor: " + e; cv.style.opacity = .2; });
   MV.on("color", function () { paint(); updateLegend(); MV.emit("recolor"); });
   MV.on("hl", function () { paint(); });
+  MV.on("pins", function () { paint(); });
   MV.on("tab", function () { paint(); updateLegend(); });
   var rs = MV.debounce(function () { paint(); updateLegend(); }, 80);
   window.addEventListener("resize", rs);

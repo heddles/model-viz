@@ -15,6 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import numpy as np
+
 from model_viz.sharded import is_index, model_stem, path_signature, referenced_names, referenced_paths
 from model_viz.render import SIZE, render_png
 from model_viz.fingerprint import classify, model_distances, model_fingerprint
@@ -811,11 +813,86 @@ def h_inspect(handler: "Handler", m: re.Match) -> tuple[int, object]:
     return 200, out
 
 
+def _load_matrix(values, shape: tuple[int, ...]) -> np.ndarray:
+    """The whole tensor as a float32 array (rows x cols; 1-D stays 1-D), read in bounded chunks."""
+    from model_viz.tensor_inspect import CHUNK_ELEMS, _read_rows
+    rows = int(shape[0]) if shape else 1
+    cols = int(math.prod(shape[1:])) if len(shape) > 1 else 1
+    if len(shape) <= 1:
+        return np.asarray(_read_rows(values, 0, 1, rows)[0], dtype=np.float32)
+    out = np.empty((rows, cols), np.float32)
+    step = max(1, CHUNK_ELEMS // max(1, cols))
+    for r0 in range(0, rows, step):
+        out[r0:r0 + step] = _read_rows(values, r0, min(rows, r0 + step), cols)
+    return out
+
+
+def h_insights(handler: "Handler", m: re.Match) -> tuple[int, object]:
+    """Static weight diagnostics for one tensor (spectrum, heads or key-value memory, outliers), computed on demand
+    and cached in memory and on disk. /view and /inspect never wait for it."""
+    from model_viz import insights
+    mid = unquote(m.group(1))
+    raw = parse_qs(urlsplit(handler.path).query, keep_blank_values=True).get("tensor", [])
+    if not raw or not raw[0]:
+        raise ApiError(400, "empty tensor parameter" if raw else "missing tensor parameter")
+    name = raw[0]
+    path = resolve_or_404(handler.server.models_dir, mid)
+    srv = handler.server
+    try:
+        key = (str(path.resolve()), path_signature(path), name, insights.VERSION)  # signature taken before reading
+    except (ValueError, OSError) as exc:
+        raise _read_error(mid, path, exc) from exc
+
+    def compute() -> dict:
+        hit = srv.disk.get("insights", key)
+        if isinstance(hit, dict):
+            return hit
+        try:
+            found = read_tensor(path, name)
+        except UnsupportedDtype as exc:
+            raise ApiError(422, str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            raise _read_error(mid, path, exc) from exc
+        if found is None:
+            raise ApiError(404, "unknown tensor")
+        shape, values = found
+        numel = math.prod(shape) if shape else 1
+        config = model_config(path)
+        dtype = next((d for n, d, _ in _header_data(srv, mid, path)["rows"] if n == name), "")
+        if numel > insights.MAX_NUMEL:
+            res = {"version": insights.VERSION, "name": name, "shape": list(shape), "numel": int(numel),
+                   "kind": insights.kind_of(name, len(shape)), "spectral": None, "structure": None, "outliers": None,
+                   "skipped": (f"This tensor has {numel:,} weights, more than the {insights.MAX_NUMEL:,} that are "
+                               "analysed on demand, so the spectrum, structure and outlier scan are skipped.")}
+        else:
+            role = None
+            try:
+                from model_viz import roles
+                role = roles.describe_tensor(name, list(shape), dtype, config)
+            except ImportError:
+                pass
+            try:
+                with srv.heavy:
+                    w = _load_matrix(values, tuple(shape))
+                    res = insights.compute(w, name, role, config)
+            except (ValueError, OSError) as exc:
+                raise _read_error(mid, path, exc) from exc
+        res = finite(res)
+        srv.disk.put("insights", key, res)
+        return res
+
+    res = srv.insights_cache.get(key)
+    if res is None:
+        res = srv.stats_flights.get_or_compute(("insights",) + key, compute)
+        srv.insights_cache.put(key, res)
+    return 200, res
+
+
 STATIC_DIR = Path(__file__).parent / "static"
 _JS = b"application/javascript; charset=utf-8"
 _CSS = b"text/css; charset=utf-8"
 STATIC_FILES = {"viewer.js": _JS, "terrain.js": _JS, "model.js": _JS, "common.js": _JS, "heatmap.js": _JS,
-                "panel.js": _JS, "explorer.js": _JS, "index.js": _JS, "overview.js": _JS, "switcher.js": _JS, "scope.js": _JS,
+                "panel.js": _JS, "explorer.js": _JS, "index.js": _JS, "overview.js": _JS, "switcher.js": _JS, "scope.js": _JS, "insights.js": _JS,
                 "app.css": _CSS}
 
 
@@ -852,11 +929,12 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/models/([^/]+)/render\.png$"), h_render),
     ("GET", re.compile(r"^/api/models/([^/]+)/catalog$"), h_catalog),
     ("GET", re.compile(r"^/api/models/([^/]+)/inspect$"), h_inspect),
+    ("GET", re.compile(r"^/api/models/([^/]+)/insights$"), h_insights),
     ("GET", re.compile(r"^/api/analysis/correlation$"), h_correlation),
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
     ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
     ("GET", re.compile(r"^/api/analysis/terrain-diff$"), h_terrain_diff),
-    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js|common\.js|heatmap\.js|panel\.js|explorer\.js|index\.js|overview\.js|switcher\.js|scope\.js|app\.css)$"), h_static),
+    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js|common\.js|heatmap\.js|panel\.js|explorer\.js|index\.js|overview\.js|switcher\.js|scope\.js|insights\.js|app\.css)$"), h_static),
 ]
 
 
@@ -950,6 +1028,7 @@ def make_server(models_dir: Path, port: int = 0, cache_dir: Path | None = None) 
     srv.render_cache = RenderCache()
     srv.catalog_cache = StatsCache()
     srv.inspect_cache = RenderCache(64)
+    srv.insights_cache = RenderCache(64)
     return srv
 
 
