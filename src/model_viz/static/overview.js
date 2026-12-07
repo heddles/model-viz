@@ -529,7 +529,25 @@
   };
   /* Measured shape of THIS model (server: /terrain/explain "shape"), next to the 3D terrain. */
   var shapeEl = document.getElementById("ov-shape");
+  function chan(c) { return c[0] === c[1] ? "channel " + c[0] : "channels " + c[0] + "–" + c[1]; }
+  // The strip under the terrain: three measured facts, as pills (the full readout is in the "Read this terrain" drawer).
+  function renderPills(sh) {
+    var host = document.getElementById("ov-pills");
+    if (!host) return;
+    var old = host.querySelector(".measured");
+    if (old) old.parentNode.removeChild(old);
+    if (!sh) return;
+    var out = [], t = sh.trend_pct;
+    if (typeof t === "number") out.push(Math.abs(t) < 10 ? "No trend with depth" : "Weights " + (t > 0 ? "grow " : "shrink ") + Math.round(Math.abs(t)) + "% with depth");
+    if (sh.peak) out.push("Tallest: layer " + sh.peak.layer + ", " + chan(sh.peak.channels) + ", " + sh.peak.times_median.toFixed(1) + "×");
+    out.push(sh.ridges && sh.ridges.length ? (sh.ridges.length === 1 ? "Ridge at " + chan(sh.ridges[0].channels) : sh.ridges.length + " ridges") : "No ridge");
+    var span = document.createElement("span");
+    span.className = "measured";
+    span.innerHTML = out.map(function (x) { return '<span class="pill">' + esc(x) + "</span>"; }).join("");
+    host.insertBefore(span, host.firstChild);
+  }
   function renderShape() {
+    renderPills(X && X.shape);
     if (!shapeEl) return;
     var sh = X && X.shape;
     if (!sh || !sh.lines || !sh.lines.length) {
@@ -537,7 +555,7 @@
       return;
     }
     shapeEl.innerHTML = sh.lines.map(function (l) {
-      var meaning = l.may_mean ? '<div class="muted small">May mean: ' + esc(l.may_mean) + " " + conf(l.label) +
+      var meaning = l.may_mean ? '<div class="sub">May mean: ' + esc(l.may_mean) + " " + conf(l.label) +
         (l.guide ? ' <a href="/guide#' + esc(l.guide) + '">More</a>' : "") + "</div>" : "";
       return "<li>" + esc(l.text) + meaning + "</li>";
     }).join("");
@@ -571,8 +589,8 @@
     if (hl && pr && pr.scrollIntoView) { var r = pr.getBoundingClientRect(); if (r.top < 0 || r.bottom > window.innerHeight) pr.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
   });
 
-  /* ---- 5. 3D tab ---------------------------------------------------------- */
-  var cv3 = document.getElementById("terrain"), ymul = 1, started3d = false;
+  /* ---- 5. terrain height control ------------------------------------------ */
+  var cv3 = document.getElementById("terrain"), ymul = 1;
   function applyY() {
     var S = cv3 && cv3.mvScene;
     if (S) { S.ymul = ymul; S.draw(); }
@@ -580,16 +598,6 @@
   if (cv3) cv3.addEventListener("mv-terrain-ready", function () { var S = cv3.mvScene; if (S) S.ymul = ymul; });
   var ysel = document.getElementById("ov-ymul");
   if (ysel) ysel.addEventListener("change", function () { ymul = Number(ysel.value) || 1; applyY(); });
-  Array.prototype.forEach.call(root.querySelectorAll("[data-ovtab]"), function (t) {
-    t.addEventListener("click", function () {
-      var which = t.getAttribute("data-ovtab");
-      Array.prototype.forEach.call(root.querySelectorAll("[data-ovtab]"), function (o) { o.setAttribute("aria-selected", o === t ? "true" : "false"); });
-      document.getElementById("ov-view-map").hidden = which !== "map";
-      document.getElementById("ov-view-3d").hidden = which !== "3d";
-      if (which === "3d" && cv3 && !started3d) { started3d = true; cv3.mvWanted = true; cv3.dispatchEvent(new Event("mv-terrain-start")); }
-      if (which === "map") drawMap();
-    });
-  });
   var cmp = document.getElementById("ov-compress");
   if (cmp) cmp.addEventListener("change", function () { compress = cmp.checked; drawMap(); });
 
@@ -598,7 +606,7 @@
     if (!hasData()) return;
     computeGeo();
     drawProfile(); drawStrip(); drawNorms(); setHover(null);
-    if (T && !document.getElementById("ov-view-map").hidden) drawMap();
+    if (T) drawMap();
   }
   function refresh() {
     build();

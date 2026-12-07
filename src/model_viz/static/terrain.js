@@ -88,7 +88,7 @@
     gl.linkProgram(prog);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { say("Could not initialise WebGL shaders."); return null; }
     gl.useProgram(prog);
-    var S = { gl: gl, yaw: 0.6, pitch: 0.52, dist: 2.2, tri: 0, lines: 0, pending: false };
+    var S = { gl: gl, yaw: 0.6, pitch: 0.52, dist: Number(canvas.getAttribute("data-dist")) || 2.2, tri: 0, lines: 0, pending: false };
     var lp = gl.getAttribLocation(prog, "p"), ln = gl.getAttribLocation(prog, "n");
     var uM = gl.getUniformLocation(prog, "m"), uL = gl.getUniformLocation(prog, "lt");
     var uY = gl.getUniformLocation(prog, "yr"), uE = gl.getUniformLocation(prog, "edge");
@@ -293,6 +293,10 @@
     }).catch(function (e) { say("Could not load terrain (" + e.message + ")."); return null; });
   }
 
+  // The model page shows one view at a time; a terrain created while its view was hidden redraws when it appears.
+  document.addEventListener("mv-shown", function () {
+    canvases.forEach(function (c) { if (c.mvScene) c.mvScene.redraw(); });
+  });
   // "Axes and labels" checkboxes (overview terrain, /compare): one switch for every scene on the page.
   ["ov-axes", "cmp-axes"].forEach(function (id) {
     var box = document.getElementById(id);

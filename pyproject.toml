@@ -16,7 +16,7 @@ dev = ["pytest>=8"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-model_viz = ["static/*.js", "static/*.css"]
+model_viz = ["static/*.js", "static/*.css", "static/fonts/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

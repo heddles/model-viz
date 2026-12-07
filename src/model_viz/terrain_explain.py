@@ -565,7 +565,8 @@ def shape_readout(terrain: dict) -> dict | None:
     if isinstance(rough, (int, float)):
         add("roughness", f"Within a layer, cells typically sit about {_p(_pct(float(rough)))} (one standard deviation) "
                          "from that layer's median.", "roughness")
-    return {"depth": depth, "peak": peak, "ridges": ridges, "lines": lines}
+    trend_pct = _pct(float(trend)) if isinstance(trend, (int, float)) and L > 1 else None
+    return {"depth": depth, "peak": peak, "ridges": ridges, "lines": lines, "trend_pct": trend_pct}
 
 
 def explain_terrain(terrain: dict, config: dict | None, rows: list[tuple[str, str, tuple]],

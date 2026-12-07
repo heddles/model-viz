@@ -891,9 +891,12 @@ def h_insights(handler: "Handler", m: re.Match) -> tuple[int, object]:
 STATIC_DIR = Path(__file__).parent / "static"
 _JS = b"application/javascript; charset=utf-8"
 _CSS = b"text/css; charset=utf-8"
+_WOFF2 = b"font/woff2"
 STATIC_FILES = {"viewer.js": _JS, "terrain.js": _JS, "model.js": _JS, "common.js": _JS, "heatmap.js": _JS,
                 "panel.js": _JS, "explorer.js": _JS, "index.js": _JS, "overview.js": _JS, "switcher.js": _JS, "scope.js": _JS, "insights.js": _JS,
-                "app.css": _CSS}
+                "ui.js": _JS, "app.css": _CSS, "design.css": _CSS,
+                "fonts/HankenGrotesk-Regular.woff2": _WOFF2, "fonts/HankenGrotesk-Medium.woff2": _WOFF2,
+                "fonts/HankenGrotesk-SemiBold.woff2": _WOFF2, "fonts/OFL.txt": b"text/plain; charset=utf-8"}
 
 
 def h_static(handler: "Handler", m: re.Match) -> tuple[int, object]:
@@ -934,7 +937,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
     ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
     ("GET", re.compile(r"^/api/analysis/terrain-diff$"), h_terrain_diff),
-    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js|common\.js|heatmap\.js|panel\.js|explorer\.js|index\.js|overview\.js|switcher\.js|scope\.js|insights\.js|app\.css)$"), h_static),
+    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js|common\.js|heatmap\.js|panel\.js|explorer\.js|index\.js|overview\.js|switcher\.js|scope\.js|insights\.js|ui\.js|app\.css|design\.css|fonts/(?:HankenGrotesk-(?:Regular|Medium|SemiBold)\.woff2|OFL\.txt))$"), h_static),
 ]
 
 

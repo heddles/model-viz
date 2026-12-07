@@ -35,23 +35,24 @@ def test_model_page_loads_insights_after_panel_and_has_pin_toggle(base):
     st, body, _ = raw(base + "/view/m")
     page = body.decode()
     assert st == 200 and '<label class="check" id="pins-wrap" hidden>' in page and 'id="pins-toggle"' in page
+    for hook in ('id="kpi-strip"', 'id="mini-spectrum"', 'id="mini-balance"', 'id="mini-hist"', 'id="pill-bar"', 'id="details-drawer"'):
+        assert hook in page, hook
     order = [page.index(f"/static/{n}") for n in ("panel.js", "insights.js", "explorer.js")]
     assert order == sorted(order)                                       # card placeholders exist before insights fill them
     assert "/api/models/m/insights" not in page                         # nothing is fetched or computed by the page itself
 
 
-def test_insight_assets_have_four_cards_and_the_honest_caveats(base):
+def test_inspector_readouts_and_the_honest_caveats(base):
     panel, ins = _static(base, "panel.js"), _static(base, "insights.js")
-    for cid in ("ins-role", "ins-spectral", "ins-structure", "ins-outliers"):
-        assert cid in panel, cid
-    for needle in ("Spectral health", "Structure breakdown", "Outliers, super-weights", "What this tensor does"):
+    for needle in ("det-spectral", "det-structure", "det-outliers", "det-method", "Methods and sources"):
         assert needle in panel, needle
-    for needle in ("Quantization clipping risk", "not a quality or accuracy score", "within one family", "Elhage et al. 2021", "Geva et al. 2021",
-                   "Yu et al. 2024", "Dettmers et al. 2022", "not the same as important", "Heuristic from this tensor alone",
-                   "we cannot confirm", "Martin &amp; Mahoney"):
+    for needle in ("Effective rank", "Spectral α", "Outliers and quantization", "INT4", "not a quality score", "of one family",
+                   "Elhage et al. 2021", "Geva et al. 2021", "Yu et al. 2024", "Dettmers et al. 2022", "Weight size is not importance",
+                   "heuristic from this tensor alone", "not proof", "Martin &amp; Mahoney"):
         assert needle in ins, needle
-    assert "SwiGLU adds a gate" in ins and "SwiGLU adds a gate" in panel          # the analogy is stated, not hidden
-    assert "/insights" in ins and "MV.emit(\"pins\")" in ins
+    assert "SwiGLU is an analogy" in ins and "SwiGLU adds a gate" in panel          # the analogy is stated, not hidden
+    assert "/insights" in ins and 'MV.emit("pins")' in ins
+    assert "Large is not the same as important" in panel                             # said once, in the methods drawer
 
 
 def test_heatmap_draws_pins_at_exact_coordinates(base):

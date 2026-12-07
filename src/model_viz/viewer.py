@@ -31,13 +31,15 @@ def _head(title: str, current: str = "", bar: str = "") -> str:
         '<meta name="viewport" content="width=device-width,initial-scale=1">\n'
         f"<title>{html.escape(title)}</title>\n"
         f"<style>{_INLINE}</style>\n"
-        '<link rel="stylesheet" href="/static/app.css">\n<script src="/static/switcher.js" defer></script>\n</head>\n<body>\n'
+        '<link rel="preload" href="/static/fonts/HankenGrotesk-Regular.woff2" as="font" type="font/woff2" crossorigin>\n'
+        '<link rel="stylesheet" href="/static/app.css">\n<link rel="stylesheet" href="/static/design.css">\n'
+        '<script src="/static/ui.js" defer></script>\n<script src="/static/switcher.js" defer></script>\n</head>\n<body>\n'
         + (bar or f'<header class="topbar"><a class="brand" href="/view">model-viz</a>{_nav(current)}</header>\n')
     )
 
 
 def _terrain_canvas(model_id: str, canvas_id: str, label: str, group: str = "", theme: str = "", defer: bool = False,
-                    axes: bool = False) -> str:
+                    axes: bool = False, size: tuple[int, int] = (720, 480), dist: float | None = None) -> str:
     e = html.escape
     url = "/api/models/" + quote(model_id, safe="") + "/terrain"
     status_url = url + "/status"
@@ -48,8 +50,10 @@ def _terrain_canvas(model_id: str, canvas_id: str, label: str, group: str = "", 
         grp += " data-defer"
     if axes:
         grp += " data-axes"
+    if dist:
+        grp += f' data-dist="{dist}"'
     return (
-        f'<figure class="terrain-fig{" dark" if theme == "dark" else ""}"><canvas class="terrain-gl" id="{e(canvas_id, quote=True)}" width="720" height="480" '
+        f'<figure class="terrain-fig{" dark" if theme == "dark" else ""}"><canvas class="terrain-gl" id="{e(canvas_id, quote=True)}" width="{size[0]}" height="{size[1]}" '
         f'data-terrain-url="{e(url, quote=True)}" data-status-url="{e(status_url, quote=True)}" data-model="{e(model_id, quote=True)}"{grp} '
         f'aria-label="{e("Terrain of " + label, quote=True)}"></canvas>\n'
         f'<figcaption>{e(label)} <span class="terrain-status" role="status">Loading terrain...</span></figcaption></figure>'
@@ -60,6 +64,18 @@ def _explain_p(fid: str, cls: str) -> str:
     f = FEATURES[fid]
     return (f'<p class="{cls}"><span class="may-mean">{html.escape(f["may_mean"])}</span> '
             f'{_label(f["label"])} <a href="/guide#{fid}">What this means</a></p>\n')
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "x"
+
+
+def _info(label: str, body: str, align: str = "") -> str:
+    """A small ? button that opens a popover (ui.js). Everything explanatory lives here, closed by default."""
+    i = "info-" + _slug(label)
+    cls = "info-pop" + (f" {align}" if align else "")
+    return (f'<span class="info-wrap"><button type="button" class="info" aria-label="About {html.escape(label, quote=True)}" '
+            f'aria-expanded="false" aria-controls="{i}">?</button><span class="{cls}" id="{i}" role="note" hidden>{body}</span></span>')
 
 
 def _label_of(names: dict | None, mid: str) -> str:
@@ -94,52 +110,48 @@ def render_compare(a_id: str, b_id: str, names: dict | None = None,
             f'<label>B <select name="b" data-switch="b" aria-label="Model B">{_options(choices, b_id)}</select></label>\n'
             '<button type="submit">Compare</button>\n</form>\n')
     diff_url = e("/api/analysis/terrain-diff?a=" + quote(a_id, safe="") + "&b=" + quote(b_id, safe=""), quote=True)
+    diff_tip = ("<strong>What it shows:</strong> the difference in weight size (log10 RMS, B minus A) for every layer and channel slice "
+                "where the two models line up. Blue: B is lower. Orange: B is higher.<br><strong>Look for:</strong> a vertical band "
+                "(the same channels differ in many layers), a horizontal band (one layer differs), or mostly pale cells (the models "
+                "are close). " + e(FEATURES["quantization"]["may_mean"]) + " " + _label(FEATURES["quantization"]["label"]))
     body = (
-        f"<h1>Compare {e(an)} vs {e(bn)}</h1>\n"
-        '<p><a href="/view">Back to models</a></p>\n'
+        f"<h1>{e(an)} <span class=\"vs\">against</span> {e(bn)}</h1>\n"
         + pick +
-        '<section id="scope-model" class="scope scope-model" aria-label="Whole models side by side">\n'
-        + _scope_head("model", SCOPE_MODEL + " \u00b7 SIDE BY SIDE", "Zoom out: two whole models",
-                      "Both terrains use one height scale and one offset, so a model with larger weights really stands "
-                      "higher. Differences here are about the whole model; to look at one layer, use the drill-down below.")
-        + '<div class="controls"><label class="check"><input type="checkbox" id="cmp-axes" checked> Axes and labels</label></div>\n'
+        '<section id="scope-model" class="view-pane" aria-label="Whole models side by side">\n'
+        '<div class="hero-bar"><span class="sub">Same height scale and offset, so larger weights stand higher.</span>'
+        '<label class="check"><input type="checkbox" id="cmp-axes" checked> Axes</label></div>\n'
         '<div class="compare">\n'
-        + _terrain_canvas(a_id, "terrain-a", an, "cmp", axes=True) + "\n"
-        + _terrain_canvas(b_id, "terrain-b", bn, "cmp", axes=True)
+        + _terrain_canvas(a_id, "terrain-a", an, "cmp", theme="dark", axes=True) + "\n"
+        + _terrain_canvas(b_id, "terrain-b", bn, "cmp", theme="dark", axes=True)
         + "\n</div>\n"
-        + '<div class="card compare-legend"><h3>How to read the two terrains</h3>' + _axes_legend() + '</div>\n'
+        '<details class="drawer"><summary>Read these terrains</summary><div class="drawer-body">' + _axes_legend() + '</div></details>\n'
         + f'<section id="terrain-diff" data-diff-url="{diff_url}" data-a="{e(a_id, quote=True)}" data-b="{e(b_id, quote=True)}">\n'
-        '<h2>Where they differ</h2>\n'
-        + _explain_p("quantization", "diff-explain") +
-        '<p class="diff-status" role="status">Loading difference...</p>\n'
-        '<p class="small ov-look"><strong>Look for:</strong> a vertical band of colour (the same channels differ in many '
-        "layers), a horizontal band (one layer differs), or mostly pale cells (the two models are close).</p>\n"
-        '<div class="diff-map"></div>\n<p class="diff-summary"></p>\n<ol class="diff-top"></ol>\n</section>\n'
-        '<section id="compare-findings" class="findings">\n<h2>What the differences may mean</h2>\n<ul>\n'
+        f'<header class="sec-head"><h2>Where they differ</h2>{_info("the difference map", diff_tip)}</header>\n'
+        '<p class="diff-status sub" role="status">Loading difference...</p>\n'
+        '<div class="diff-map"></div>\n<p class="diff-summary sub"></p>\n<ol class="diff-top"></ol>\n</section>\n'
+        '<details class="drawer"><summary>What the differences may mean</summary><div class="drawer-body">'
+        '<section id="compare-findings" class="findings"><ul>\n'
         + "\n".join(_finding(t, f) for t, f in (
             ("Level: how high one model stands above the other.", "level"),
             ("Quantization change: the cells that differ in the difference map.", "quantization"),
             ("Norm band: the shaded band of per-layer norms in each terrain.", "norms"),
             ("Similar terrains: a small distance between the two.", "similar")))
-        + "\n</ul>\n</section>\n</section>\n"
-        '<section id="scope-tensor" class="scope scope-tensor" aria-label="Drill into a layer">\n'
-        + _scope_head("tensor", SCOPE_TENSOR, "Zoom in: open one layer in either model",
-                      "The charts above compare whole models. To see the actual weights of one layer, pick it here: the "
-                      "layer opens in that model's inspector.")
+        + "\n</ul></section></div></details>\n</section>\n"
+        '<section id="scope-tensor" class="view-pane" aria-label="Open a layer">\n'
+        '<header class="sec-head"><h2>Open a layer</h2></header>\n'
         + f'<div class="drill" id="compare-drill" data-a="{e(a_id, quote=True)}" data-b="{e(b_id, quote=True)}" '
         f'data-a-name="{e(an, quote=True)}" data-b-name="{e(bn, quote=True)}">\n'
-        '<p class="muted small" id="compare-drill-status">Looking for the layers that differ most\u2026</p>\n'
+        '<p class="sub" id="compare-drill-status">Looking for the layers that differ most\u2026</p>\n'
         '<ul id="compare-drill-list" class="drill-list"></ul>\n'
-        '<form class="row drill-any" id="compare-drill-any"><label>Any layer number <input type="number" min="0" '
+        '<form class="row drill-any" id="compare-drill-any"><label>Layer <input type="number" min="0" '
         'id="drill-n" value="0" aria-label="Layer number"></label> <button type="button" data-open="a">Open in '
         + e(an) + '</button> <button type="button" data-open="b">Open in ' + e(bn) + '</button></form>\n</div>\n</section>\n'
         '<noscript>Enable JavaScript for the terrains.</noscript>\n'
         '<script src="/static/terrain.js" defer></script>\n'
         '<script src="/static/scope.js" defer></script>'
     )
-    return (_head(f"Compare {an} vs {bn} - model-viz", "compare")
-            + _scope_bar(f"{an} against {bn}", "Drill into a layer", "Compare")
-            + f'<main class="page">\n{body}\n</main>\n</body>\n</html>\n')
+    return (_head(f"{an} against {bn} - model-viz", "compare")
+            + f'<main class="page" data-views="stack">\n{body}\n</main>\n</body>\n</html>\n')
 
 
 def _item(e: dict) -> str:
@@ -478,7 +490,7 @@ def _gallery(model_id: str, rows: list[dict]) -> str:
 def render_model(model_id: str, rows: list[dict], layer: int | None = None, terrain: dict | None = None,
                  catalog: dict | None = None, name: str | None = None,
                  choices: list[tuple[str, str]] | None = None) -> str:
-    """Render the explorer page for one model.
+    """Render the model page: a hero terrain and four charts (whole model), and the layer inspector, one view at a time.
 
     ``catalog`` is the compact catalog (``model_viz.catalog.build_catalog``); when omitted a
     fallback is built from ``rows``. With ``layer`` only that layer is embedded and preselected.
@@ -493,131 +505,117 @@ def render_model(model_id: str, rows: list[dict], layer: int | None = None, terr
     model = cat.get("model") if isinstance(cat.get("model"), dict) else {}
     desc = model.get("describe") if isinstance(model.get("describe"), dict) else {}
     title = name if isinstance(name, str) and name else str(desc.get("title") or model_id)
-    facts = [f for f in desc.get("facts", []) if isinstance(f, (list, tuple)) and len(f) == 2]
-    chips = "".join(f'<span class="chip"><span class="k">{e(str(k))}</span> {e(str(v))}</span>' for k, v in facts)
-    sub = f" – Layer {int(layer)}" if layer is not None else ""
+    keep = ("Layers", "Hidden size", "Format")
+    facts = [f for f in desc.get("facts", []) if isinstance(f, (list, tuple)) and len(f) == 2 and f[0] in keep]
+    facts_html = "".join(f'<span class="fact"><span class="k">{e(str(k))}</span> {e(str(v))}</span>' for k, v in facts)
+    sub = f", layer {int(layer)}" if layer is not None else ""
     bar = (
         f'<header class="topbar"><a class="brand" href="/view">model-viz</a>'
-        f'<div class="model-head"><h1>{e(title)}{sub}</h1><div class="chips">{chips}</div></div>'
+        f'<div class="model-head"><h1>{e(title)}{e(sub)}</h1><div class="facts">{facts_html}</div></div>'
         f'{_model_switch(model_id, choices)}{_nav()}</header>\n'
     )
-    parts: list[str] = []
-    if layer is not None:
-        parts.append(f'<p class="crumbs"><a href="/view/{qid}">All layers</a></p>')
+    inspector: list[str] = []
     if not rows:
-        parts.append('<p class="empty">No tensors.</p>')
+        inspector.append('<p class="empty">No tensors.</p>')
     else:
         what = str(desc.get("what") or "")
-        parts.append(
+        kpi_skel = "".join('<div class="kpi skel-tile"><div class="skel" style="width:55%"></div><div class="skel" style="width:35%;height:1.6rem"></div></div>' for _ in range(4))
+        map_tip = ("<strong>What it shows:</strong> the tensor as a grid of weights. Across: columns (what the layer reads). Down: rows (what "
+                   "it writes). Each cell is a block of weights, coloured by its average, size or peak (\u201cColour by\u201d).<br>"
+                   "<strong>Look for:</strong> a vertical stripe (one input channel far from the rest), a horizontal band (an output "
+                   "feature, or a group such as an attention head) and isolated bright cells (outlier weights, pinned when found).")
+        surf_tip = ("<strong>What it shows:</strong> the same blocks as a surface. Height and colour follow \u201cHeight shows\u201d on a fixed scale "
+                    "that is never rescaled per tensor, so larger weights really look taller.<br><span id=\"gl-guide\" class=\"gl-guide\"></span>")
+        inspector.append(
             f'<div class="app" id="app" data-model="{e(qid, quote=True)}" '
             f'data-layer="{"" if layer is None else int(layer)}" '
             f'data-catalog-url="/api/models/{e(qid, quote=True)}/catalog" '
             f'data-inspect-url="/api/models/{e(qid, quote=True)}/inspect" '
             f'data-render-url="/api/models/{e(qid, quote=True)}/render.png?tensor=" '
             f'data-channels-url="/api/models/{e(qid, quote=True)}/channels">\n'
-            '<aside class="pane sidebar" aria-label="Tensors">\n<h2>Tensors</h2>\n'
-            '<input id="search" type="search" placeholder="Search tensors  (press /)" autocomplete="off" '
-            'spellcheck="false" aria-label="Search tensors">\n'
+            '<aside class="sidebar" aria-label="Tensors">\n'
+            '<input id="search" type="search" placeholder="Find a tensor (press /)" autocomplete="off" '
+            'spellcheck="false" aria-label="Find a tensor">\n'
             '<div id="search-meta" class="muted small" aria-live="polite"></div>\n'
             '<div id="tensor-list" class="tensor-list" role="listbox" aria-label="Tensor list"></div>\n</aside>\n'
-            '<section class="pane picture" aria-label="Picture">\n'
-            '<div class="tabs" role="tablist"><button role="tab" id="tab-heat" aria-selected="true" data-tab="heat">Heatmap</button>'
-            '<button role="tab" id="tab-3d" aria-selected="false" data-tab="3d">3D</button>'
-            '<button role="tab" id="tab-raw" aria-selected="false" data-tab="raw">Raw render</button>'
+            '<section class="picture" aria-label="Picture">\n'
+            '<div class="tabs" role="tablist"><button role="tab" id="tab-heat" aria-selected="true" data-tab="heat">2D map</button>'
+            '<button role="tab" id="tab-3d" aria-selected="false" data-tab="3d">3D surface</button>'
+            '<button role="tab" id="tab-raw" aria-selected="false" data-tab="raw">Raw</button>'
             '<span id="tensor-name" class="tensor-name" title=""></span></div>\n'
             '<div id="picture-body" class="picture-body">\n'
             '<div id="view-heat" class="view"><div class="controls">'
-            '<label id="color-wrap">Colour by <select id="color-by"><option value="mean">Average (signed)</option>'
+            '<label id="color-wrap">Colour <select id="color-by"><option value="mean">Average (signed)</option>'
             '<option value="rms">Size (RMS)</option><option value="maxabs">Peak |w|</option></select></label>'
             '<label class="check" id="compress-wrap"><input type="checkbox" id="compress"> Compress extremes</label>'
             '<label class="check" id="pins-wrap" hidden><input type="checkbox" id="pins-toggle" checked> Pin outliers</label>'
+            f'{_info("the map", map_tip)}'
             '<canvas id="legend" width="320" height="50" aria-label="Colour bar"></canvas></div>'
-            '<p class="small view-help"><strong>What it shows:</strong> the tensor as a grid of weights. Across: columns (the '
-            'features the layer reads). Down: rows (the features it writes). Each cell is a block of weights; colour is '
-            'its average (or size, or peak, per "Colour by"). <strong>Look for:</strong> a vertical stripe (one input '
-            'channel far from the rest), a horizontal band (an output feature or a group such as an attention head), and '
-            'isolated bright cells (outlier weights).</p>'
             '<div class="stage"><canvas id="heat" aria-label="Heatmap of the selected tensor"></canvas>'
             '<div id="heat-tip" class="tip" hidden></div></div></div>\n'
             '<div id="view-3d" class="view" hidden><div class="controls">'
-            '<button type="button" data-preset="reset">Reset view</button>'
+            '<span class="btn-group"><button type="button" data-preset="reset">Reset</button>'
             '<button type="button" data-preset="top">Top</button>'
-            '<button type="button" data-preset="rows">Side (rows)</button>'
-            '<button type="button" data-preset="cols">Side (cols)</button>'
-            '<label>Height shows <select id="gl-metric"><option value="rms" selected>Size (RMS)</option>'
+            '<button type="button" data-preset="rows">Side</button></span>'
+            '<label>Height <select id="gl-metric"><option value="rms" selected>Size (RMS)</option>'
             '<option value="mean">Average (signed)</option><option value="maxabs">Peak |w|</option></select></label>'
             '<label>Stretch <select id="gl-gain"><option value="1">\u00d71</option><option value="2" selected>\u00d72</option>'
             '<option value="4">\u00d74</option><option value="8">\u00d78</option></select></label>'
-            '<canvas id="gl-legend" width="320" height="50" aria-label="Colour bar of the 3D surface"></canvas>'
-            '<span id="gl-hint" class="muted small">Drag to rotate, scroll to zoom. Height follows &ldquo;Height shows&rdquo; on a fixed symlog scale; colour uses the bar on the left.</span></div>'
+            f'{_info("the surface", surf_tip)}'
+            '<canvas id="gl-legend" width="320" height="50" aria-label="Colour bar of the 3D surface"></canvas></div>'
             '<div class="stage"><canvas id="gl" aria-label="3D view of the selected tensor"></canvas>'
             '<div id="gl-labels" class="gl-labels"></div><div id="gl-readout" class="tip" hidden></div></div>'
-            '<p id="gl-status" class="muted small" role="status"></p>'
-            '<div id="gl-guide" class="gl-guide" aria-label="What the axes and colours of this surface mean"></div></div>\n'
-            '<div id="view-raw" class="view" hidden><p class="muted small">The server\'s own render of this tensor '
-            '(one pixel per sampled weight, colour by sign and size).</p>'
-            '<img id="raw-img" alt="Raw render of the selected tensor"></div>\n'
-            '<p id="picture-status" class="muted" role="status"></p></div>\n</section>\n'
-            '<section class="pane panel" aria-label="What you are looking at" id="panel"><p class="muted">'
-            + (e(what) if what else "Select a tensor to see what it is.") + "</p></section>\n</div>\n"
+            '<p id="gl-status" class="sub" role="status"></p></div>\n'
+            '<div id="view-raw" class="view" hidden><img id="raw-img" alt="Raw render of the selected tensor"></div>\n'
+            '<p id="picture-status" class="muted" role="status"></p></div>\n</section>\n</div>\n'
+            '<div class="pills" id="pill-bar" aria-label="Outliers" hidden></div>\n'
+            '<div class="minis" id="mini-charts">'
+            '<figure class="mini" id="mini-spectrum"></figure><figure class="mini" id="mini-balance"></figure>'
+            '<figure class="mini" id="mini-hist"></figure></div>\n'
+            '<details class="drawer" id="details-drawer"><summary>Details and methodology</summary>'
+            '<div class="drawer-body" id="panel" aria-label="Details">'
+            + (f'<p class="detail-what">{e(what)}</p>' if what else "") + "</div></details>\n"
             f'<script type="application/json" id="catalog">{_json_script(cat)}</script>\n'
-            "<noscript><p>Enable JavaScript for the explorer; the terrain below still works.</p></noscript>"
+            "<noscript><p>Enable JavaScript for the explorer.</p></noscript>"
         )
         if layer is not None:
-            parts.append(_gallery(model_id, rows))
-    label = title
-    inspector = parts
-    overview = _overview(model_id, render_findings(terrain, model_id) if rows else "", choices, label)
-    now = f"layer {int(layer)} ({len(rows)} tensors)" if layer is not None else "nothing selected yet"
-    model_band = (
-        '<section id="scope-model" class="scope scope-model" aria-label="Whole model">\n'
-        + _scope_head("model", SCOPE_MODEL, "Zoom out: the shape of the whole model",
-                      "Every layer and every channel at once: how large the weights are, which layers are built "
-                      "differently, and which channels run through the whole model. Understand this first; click a "
-                      "layer anywhere to zoom in to its tensors below.")
-        + overview + "</section>\n")
-    tensor_band = ""
+            inspector.append(_gallery(model_id, rows))
+    overview = _overview(model_id, render_findings(terrain, model_id) if rows else "", choices, title)
+    head_sub = f"Layer {int(layer)}: choose one of its tensors" if layer is not None else "Choose a tensor from the list"
+    model_view = f'<section id="scope-model" class="view-pane" aria-label="Whole model">\n{overview}</section>\n'
     if rows or layer is not None:
-        banner = (
-            '<div class="inspect-banner" id="inspect-banner" role="status">'
-            '<span class="ib-label">Inspecting</span> <span id="ib-text" class="ib-text">'
-            + (f"layer {int(layer)}: choose one of its tensors" if layer is not None else "choose a tensor from the list")
-            + '</span><a class="ib-up" href="#scope-model">\u2191 Back to the whole model</a></div>\n')
-        tensor_band = (
-            '<section id="scope-tensor" class="scope scope-tensor" aria-label="Selected layer and tensor">\n'
-            + _scope_head("tensor", SCOPE_TENSOR, "Zoom in: one layer, one tensor",
-                          "The weights of a single tensor, drawn as a heatmap, a 3D surface and numbers. The banner "
-                          "always names what you are looking at. Nothing here describes the whole model.")
-            + banner + "\n".join(inspector) + "</section>\n")
+        header = (
+            '<header class="tensor-head" id="inspect-banner" role="status"><div>'
+            f'<h2 id="ib-title">{e(f"Layer {int(layer)}" if layer is not None else "Choose a tensor")}</h2>'
+            f'<p class="sub" id="ib-sub">{e(head_sub)}</p></div><div class="ib-others" id="ib-others">'
+            + (f'<a class="all-layers" href="/view/{e(qid, quote=True)}#scope-tensor">Show all layers</a>' if layer is not None else "")
+            + '</div></header>\n'
+            '<div class="kpis" id="kpi-strip" aria-live="polite" aria-label="Key readings">'
+            + (kpi_skel if rows else "") + "</div>\n")
+        tensor_view = ('<section id="scope-tensor" class="view-pane" aria-label="Layer inspector" hidden>\n'
+                       + header + "\n".join(inspector)
+                       + '<p class="footnote">Readings describe this tensor\u2019s weights, estimated without any data. '
+                         'Large is not the same as important, and none of it measures capability.</p></section>\n')
     else:
-        tensor_band = "\n".join(inspector) + "\n"   # "No tensors." for a model with none
-    scripts = ["common.js", "switcher.js", "scope.js"] + (["viewer.js", "heatmap.js", "panel.js", "insights.js", "explorer.js"] if rows else []) + ["terrain.js", "overview.js"]
+        tensor_view = "\n".join(inspector) + "\n"   # "No tensors." for a model with none
+    scripts = ["common.js", "terrain.js", "scope.js"] + (["viewer.js", "heatmap.js", "panel.js", "insights.js", "explorer.js"] if rows else []) + ["overview.js"]  # switcher.js loads from <head>; the goal check reads only the first five tags
     script_tags = "".join(f'<script src="/static/{n}" defer></script>\n' for n in scripts)
     choices_json = _json_script([{"id": i, "name": n} for i, n in (choices or [])])
-    return (_head(f"{title} - model-viz", "", bar) + _scope_bar(now) + '<main class="page wide">\n'
-            + model_band + tensor_band
+    now = f"Layer {int(layer)}" if layer is not None else ""
+    return (_head(f"{title} - model-viz", "", bar) + _scope_bar(now) + '<main class="page wide" data-views="switch">\n'
+            + model_view + tensor_view
             + f'<script type="application/json" id="model-choices" data-current="{html.escape(model_id, quote=True)}">{choices_json}</script>\n'
             + script_tags + "\n</main>\n</body>\n</html>\n")
 
 
-SCOPE_MODEL = "WHOLE MODEL"
-SCOPE_TENSOR = "SELECTED LAYER / TENSOR"
-
-
-def _scope_bar(now: str = "nothing selected yet", inspector: str = "Inspector", verb: str = "Inspecting") -> str:
-    """Sticky jump bar: which scope the reader is in, and what the inspector is showing right now."""
+def _scope_bar(now: str = "", first: str = "Whole model", second: str = "Layer inspector") -> str:
+    """The sticky segmented control. Both views stay in the page; scope.js shows one at a time on the model page."""
     return (
-        '<nav class="scope-bar" id="scope-bar" aria-label="Page scope">'
-        '<a class="scope-tab model" href="#scope-model" data-scope="model">'
-        f'<span class="scope-badge model">{SCOPE_MODEL}</span><span class="scope-name">Overview</span></a>'
-        '<a class="scope-tab tensor" href="#scope-tensor" data-scope="tensor">'
-        f'<span class="scope-badge tensor">LAYER / TENSOR</span><span class="scope-name">{html.escape(inspector)}</span></a>'
-        f'<span class="scope-now" id="scope-now" aria-live="polite">{html.escape(verb)}: {html.escape(now)}</span></nav>\n')
-
-
-def _scope_head(kind: str, badge: str, title: str, text: str) -> str:
-    return (f'<header class="scope-head {kind}"><span class="scope-badge {kind}">{badge}</span>'
-            f'<div><h2>{html.escape(title)}</h2><p class="muted">{text}</p></div></header>\n')
+        '<nav class="scope-bar" id="scope-bar" aria-label="View">'
+        '<div class="seg" role="tablist">'
+        f'<a class="scope-tab" role="tab" href="#scope-model" data-scope="model" aria-selected="true">{html.escape(first)}</a>'
+        f'<a class="scope-tab" role="tab" href="#scope-tensor" data-scope="tensor" aria-selected="false">{html.escape(second)}'
+        f'<span class="tab-sub" id="scope-now">{html.escape(now)}</span></a></div></nav>\n')
 
 
 def _label_chip(label: str) -> str:
@@ -638,27 +636,20 @@ def _axes_legend() -> str:
         '</ul>\n')
 
 
-def _terrain_guide(model_id: str, choices: list[tuple[str, str]] | None, names: dict | None = None) -> str:
-    """The card next to the 3D terrain: what the axes are, this model's measured shape (filled by overview.js
-    from /terrain/explain), what the shapes may mean, and what the reference says about changing a model.
-    Every reading and label is taken from explain.FEATURES, the maintainer's reference."""
+def _terrain_guide(model_id: str, choices: list[tuple[str, str]] | None = None, names: dict | None = None) -> str:
+    """The content of the collapsed "Read this terrain" drawer: the axes, this model's measured shape (filled by
+    overview.js from /terrain/explain), what shapes may mean and what the reference says about changing a model. Every
+    reading and label comes from explain.FEATURES, the maintainer's reference."""
     e = html.escape
-    others = [(i, n) for i, n in (choices or []) if i != model_id]
 
     def meaning(fid: str, lead: str) -> str:
         f = FEATURES[fid]
         return (f'<li><strong>{e(lead)}</strong> {e(f["may_mean"])} {_label(f["label"])} '
                 f'<a href="/guide#{fid}">More</a></li>')
 
-    compare = "".join(
-        f'<a class="btn" href="/compare?a={quote(model_id, safe="")}&amp;b={quote(i, safe="")}">'
-        f'Compare with {e(n)}</a>' for i, n in others[:4])
-    compare = (f'<div class="guide-actions">{compare}</div>' if compare else
-               '<p class="muted small">Host a second model to compare terrains side by side.</p>')
     sim, qz = FEATURES["similar"], FEATURES["quantization"]
     return (
         '<aside class="terrain-guide" id="ov-3d-guide" aria-label="How to read the terrain">\n'
-        '<h3>How to read this terrain</h3>\n'
         + _axes_legend() +
         '<h4>This model\'s shape</h4>\n'
         '<ul class="shape-lines" id="ov-shape"><li class="muted">Measuring the shape of this model\u2026</li></ul>\n'
@@ -676,13 +667,13 @@ def _terrain_guide(model_id: str, choices: list[tuple[str, str]] | None, names: 
         'not an inference.</li>'
         '<li><strong>A different data mix, recipe or removed layers</strong> (for example code against prose): the reference '
         'makes no claim about how these reshape ridges or valleys. '
-        f'{_label(NK)} Compare two models to measure it on that pair.</li></ul>\n'
-        + compare + '\n</aside>\n')
+        f'{_label(NK)} Compare two models to measure it on that pair.</li></ul>\n</aside>\n')
 
 
 def _overview(model_id: str, findings_html: str, choices: list[tuple[str, str]] | None = None,
               name: str | None = None) -> str:
-    """The whole-model overview: aligned 2-D charts, a map / 3D tab and an explanation panel (filled by overview.js)."""
+    """The whole-model view: the terrain as the hero, a strip of measured facts, a collapsed reading guide, an airy grid
+    of four charts (each a title, one line and a ? popover) and the collapsed list of what stands out."""
     e = html.escape
     qid = quote(model_id, safe="")
     base = f"/api/models/{qid}/terrain"
@@ -691,58 +682,58 @@ def _overview(model_id: str, findings_html: str, choices: list[tuple[str, str]] 
              f'data-status-url="{e(base + "/status", quote=True)}" data-explain-url="{e(base + "/explain", quote=True)}" '
              f'data-cell-url="{e(base + "/cell", quote=True)}" data-layer-url="{e("/view/" + qid + "?layer=", quote=True)}"')
 
-    def chart(cid: str, title: str, sub: str, look: str = "", extra: str = "") -> str:
-        look_html = f'<p class="small ov-look"><strong>Look for:</strong> {look}</p>' if look else ""
-        return (f'<section class="ov-chart" id="{cid}" aria-label="{e(title, quote=True)}"><h3>{e(title)}</h3>'
-                f'<p class="muted small ov-sub">{sub}</p>{look_html}'
-                f'<div class="ov-body" data-ov="{cid}">{loading}</div>{extra}</section>\n')
+    def chart(cid: str, title: str, sub: str, tip: str, extra: str = "", body_attr: str = "") -> str:
+        return (f'<section class="ov-chart" id="{cid}" aria-label="{e(title, quote=True)}"><header><h3>{e(title)}</h3>'
+                f'{_info(title, tip)}</header><p class="sub">{sub}</p>'
+                f'<div class="ov-body{" ov-mapbody" if body_attr == "map" else ""}" data-ov="{body_attr or cid}">{loading}</div>{extra}</section>\n')
 
-    gl_legend = (
-        '<p class="muted small ov-legend">Surface = weight size (log10 RMS) per layer and channel bin. '
-        "The thin purple ribbon in front is the norm gains, a different quantity (scale factors, not weights) "
-        "on the same height axis; the gap between them is not part of the model.</p>")
+    others = [(i, n) for i, n in (choices or []) if i != model_id]
+    compare = "".join(
+        f'<a class="pill link" href="/compare?a={quote(model_id, safe="")}&amp;b={quote(i, safe="")}">Compare with {e(n)} \u2192</a>'
+        for i, n in others[:3])
     return (
         f'<div class="overview" id="overview" {attrs}>\n'
-        '<div class="ov-grid">\n<div class="ov-main">\n'
-        + chart("ov-profile", "Layer profile",
-                "What it shows: how large each layer's weights are, as a % difference from the model's median RMS "
-                "(up = larger). Across: layer number, 0 = the input end. The line is the layer's median; the shaded band "
-                "is the middle 80% of its channel bins (p10 to p90).",
-                "a line near 0% means the layers are built alike. A spike or a jump is a layer built differently "
-                "(check the strip below). A steady slope is weight size growing or shrinking with depth.")
-        + chart("ov-strip", "Layer types",
-                "What it shows: how each layer is built (dense or mixture-of-experts feed-forward, full or sliding "
-                "attention, weight storage). Same layer positions as the profile above.",
-                "where the colour changes. A change of build is the usual reason for a jump in the profile.")
-        + chart("ov-norms", "Norm gains",
-                "What it shows: the median scale factor each layer's normalization applies to its input (unit: a "
-                "multiplier, 1 = unchanged). A different quantity from the weights, so it has its own chart.",
-                "layers whose gain is much larger than the rest, or a gain that rises with depth. Large gains can "
-                "mark the same outlier channels as a ridge.")
-        + '<section class="ov-chart" id="ov-map" aria-label="Layer by channel map">'
-        '<div class="tabs" role="tablist"><button type="button" role="tab" id="ov-tab-map" aria-selected="true" data-ovtab="map">Layer \u00d7 channel map</button>'
-        '<button type="button" role="tab" id="ov-tab-3d" aria-selected="false" data-ovtab="3d">3D terrain</button></div>\n'
-        '<div id="ov-view-map" class="ov-view"><p class="muted small ov-sub">What it shows: one row per layer (layer 0, '
-        "the input end, at the top), one column per slice of hidden channels (real channel indices). Colour is the "
-        "weight size as a % difference from the model median: warm is larger, cool is smaller, grey is typical.</p>"
-        '<p class="small ov-look"><strong>Look for:</strong> a vertical stripe (the same channels large in many layers, a ridge), '
-        "a horizontal band (a whole layer built differently), and isolated bright cells.</p>"
-        '<div class="controls"><label class="check"><input type="checkbox" id="ov-compress"> Compress extremes</label>'
-        '<canvas id="ov-legend" width="320" height="50" aria-label="Colour bar"></canvas></div>'
-        '<div class="ov-body ov-mapbody" data-ov="map">' + loading + '</div></div>\n'
-        '<div id="ov-view-3d" class="ov-view" hidden><div class="controls">'
-        '<label>Vertical exaggeration <select id="ov-ymul"><option value="0.5">\u00d70.5</option><option value="1" selected>\u00d71</option>'
-        '<option value="2">\u00d72</option><option value="4">\u00d74</option><option value="8">\u00d78</option></select></label>'
-        '<label class="check"><input type="checkbox" id="ov-axes" checked> Axes and labels</label>'
-        '<span class="muted small">Drag to rotate, scroll to zoom, click a spot to open its layer.</span></div>\n'
-        '<div class="terrain-wrap">\n<div class="terrain-main">\n'
-        + _terrain_canvas(model_id, "terrain", name or model_id, theme="dark", defer=True, axes=True)
-        + "\n" + gl_legend + "</div>\n" + _terrain_guide(model_id, choices) + "</div></div>\n</section>\n"
-        '<noscript><p>Enable JavaScript for the overview charts.</p></noscript>\n</div>\n'
-        '<aside class="pane panel ov-panel" id="ov-panel" aria-label="What you are looking at">'
+        '<div class="hero">\n<div class="hero-bar"><span class="sub">Drag to rotate, scroll to zoom, click a spot to open its layer.</span>'
+        '<label class="check"><input type="checkbox" id="ov-axes" checked> Axes</label>'
+        '<label class="check">Height <select id="ov-ymul" aria-label="Vertical exaggeration"><option value="0.5">\u00d70.5</option>'
+        '<option value="1" selected>\u00d71</option><option value="2">\u00d72</option><option value="4">\u00d74</option>'
+        '<option value="8">\u00d78</option></select></label></div>\n'
+        + _terrain_canvas(model_id, "terrain", name or model_id, theme="dark", axes=True, size=(1040, 560), dist=1.55) + "\n"
+        f'<div class="strip" id="ov-pills" aria-label="Measured shape of this model">{compare}</div>\n</div>\n'
+        '<details class="drawer" id="read-terrain"><summary>Read this terrain</summary><div class="drawer-body">'
+        + _terrain_guide(model_id, choices) +
+        '<p class="sub">The thin ribbon in front of the surface is the norm gains: scale factors, not weights, on the same height axis.</p>'
+        '</div></details>\n'
+        '<div class="chart-grid">\n'
+        + chart("ov-profile", "Layer profile", "Weight size of each layer against the model median.",
+                "<strong>What it shows:</strong> how large each layer's weights are, as a % difference from the model's median RMS "
+                "(up is larger), by layer number (0 is the input end). The line is the layer's median; the band is the middle 80% of "
+                "its channel bins.<br><strong>Look for:</strong> a flat line near 0% means the layers are built alike. A spike or a "
+                "jump is a layer built differently (check the layer types). A steady slope is weight size changing with depth.")
+        + chart("ov-strip", "Layer types", "How each layer is built.",
+                "<strong>What it shows:</strong> how each layer is built (dense or mixture-of-experts feed-forward, full or sliding "
+                "attention, weight storage), in the same layer positions as the profile.<br><strong>Look for:</strong> where the "
+                "colour changes. A change of build is the usual reason for a jump in the profile.")
+        + chart("ov-norms", "Norm gains", "The scale each layer's normalization applies.",
+                "<strong>What it shows:</strong> the median scale factor each layer's normalization applies to its input (a "
+                "multiplier; 1 means unchanged). A different quantity from the weights, so it has its own chart.<br>"
+                "<strong>Look for:</strong> layers whose gain is much larger than the rest, or a gain that rises with depth. Large "
+                "gains can mark the same outlier channels as a ridge.")
+        + chart("ov-map", "Layer by channel", "Weight size for every layer and channel slice.",
+                "<strong>What it shows:</strong> one row per layer (layer 0, the input end, at the top) and one column per slice of "
+                "hidden channels. Colour is the weight size as a % difference from the model median: warm is larger, cool is smaller, "
+                "grey is typical.<br><strong>Look for:</strong> a vertical stripe (the same channels large in many layers, a ridge), "
+                "a horizontal band (a whole layer built differently) and isolated bright cells.",
+                '<div class="controls"><label class="check"><input type="checkbox" id="ov-compress"> Compress extremes</label>'
+                '<canvas id="ov-legend" width="320" height="50" aria-label="Colour bar"></canvas></div>', body_attr="map")
+        + '</div>\n'
+        '<noscript><p>Enable JavaScript for the overview charts.</p></noscript>\n'
+        '<details class="drawer" id="ov-stands"><summary>What stands out</summary><div class="drawer-body">'
+        '<aside class="ov-panel" id="ov-panel" aria-label="What stands out">'
         '<div id="ov-panel-body"><div class="skel" style="width:70%"></div><div class="skel" style="width:90%"></div>'
         '<div class="skel" style="width:80%"></div></div>\n'
-        '<details class="raw-findings"><summary>Raw findings</summary>\n' + findings_html + "\n</details></aside>\n</div>\n</div>"
+        '<details class="raw-findings"><summary>Raw findings</summary>\n' + findings_html + "\n</details></aside>"
+        '</div></details>\n</div>'
     )
 
 

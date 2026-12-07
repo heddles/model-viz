@@ -241,7 +241,7 @@ def test_model_page_name_and_switcher(multi):
 def test_compare_any_pair_with_names_and_pickers(multi):
     st, body, _ = raw(multi + "/compare?a=qwen-a&b=pair~y")
     page = body.decode()
-    assert st == 200 and "<h1>Compare Qwen-A-3B vs pair/y</h1>" in page
+    assert st == 200 and '<h1>Qwen-A-3B <span class="vs">against</span> pair/y</h1>' in page
     assert 'id="compare-pick"' in page and 'name="a"' in page and 'name="b"' in page and 'id="compare-swap"' in page
     assert '<option value="qwen-a" selected>' in page and '<option value="pair~y" selected>' in page
     assert 'aria-label="Terrain of Qwen-A-3B"' in page and 'aria-label="Terrain of pair/y"' in page

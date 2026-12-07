@@ -125,6 +125,14 @@
     g.restore();
   }
 
+  // Short axis names for the plot; the full sentences are in the details drawer.
+  var AXES = { q: ["query features", "residual channels in"], k: ["key features", "residual channels in"], v: ["value features", "residual channels in"],
+               o: ["residual channels out", "head outputs"], gate: ["key neurons", "residual channels in"], up: ["key neurons", "residual channels in"],
+               down: ["residual channels out", "value vectors (neurons)"], embed: ["tokens", "hidden channels"] };
+  function shortAxes(d) {
+    var k = MV.kindOf ? MV.kindOf(d.name, (d.shape || []).length) : "matrix", a = AXES[k];
+    return a ? { rows: a[0], cols: a[1] } : { rows: "output features", cols: "input features" };
+  }
   function axes2d(g, d, o) {
     g.font = FONT; g.fillStyle = TXT; g.strokeStyle = TXT2; g.lineWidth = 1;
     var role = d.role || {};
@@ -149,9 +157,10 @@
     g.textAlign = "right"; g.fillText(MV.int(o.C), o.padL + o.plotW, o.padT - 8);
     // axis titles
     g.fillStyle = "#c3cad4"; g.textAlign = "left";
-    g.fillText(fit(g, "columns →  " + (role.cols || "input features"), o.plotW), o.padL, 13);
+    var sa = shortAxes(d);
+    g.fillText(fit(g, "columns: " + sa.cols, o.plotW), o.padL, 13);
     g.save(); g.translate(11, o.padT + o.plotH); g.rotate(-Math.PI / 2); g.textAlign = "left";
-    g.fillText(fit(g, "rows →  " + (role.rows || "output features"), o.plotH), 0, 0);
+    g.fillText(fit(g, "rows: " + sa.rows, o.plotH), 0, 0);
     g.restore();
   }
 

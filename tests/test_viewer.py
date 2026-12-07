@@ -295,7 +295,7 @@ def test_layer_filter():
     rows.append({"name": "embed.weight", "dtype": "F32", "shape": [2]})
     h = render_model("a b", rows, 1)
     assert "model.layers.1." in h and "model.layers.0." not in h and "embed.weight" not in h
-    assert "Layer 1" in h and 'href="/view/a%20b"' in h
+    assert "Layer 1" in h and 'href="/view/a%20b#scope-tensor"' in h and "Show all layers" in h
     assert render_model("a b", rows) == render_model("a b", rows, None)
     assert "model.layers.0." in render_model("a b", rows)
 

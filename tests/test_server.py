@@ -1345,7 +1345,7 @@ def test_layer_first_value_wins(tmp_path):
         with urllib.request.urlopen(u + "?layer=2&layer=0") as r:
             h = r.read().decode()
         assert "model.layers.2." in h and "model.layers.0." not in h
-        assert "Layer 2" in h and 'href="/view/lay"' in h
+        assert "Layer 2" in h and 'href="/view/lay#scope-tensor"' in h
     finally:
         srv.shutdown()
         srv.server_close()
