@@ -1,6 +1,15 @@
 /* Explorer: tensor navigator, search, selection state, data loading, tabs, channel scan polling. */
 (function () {
   "use strict";
+  // Bring a list item into view by scrolling its own pane only. scrollIntoView() would also scroll the page, which
+  // now opens at the whole-model overview, with the inspector further down.
+  function revealInList(el) {
+    var box = el.closest(".sidebar") || el.parentNode;
+    if (!box) return;
+    var r = el.getBoundingClientRect(), b = box.getBoundingClientRect();
+    if (r.top < b.top) box.scrollTop -= b.top - r.top + 8;
+    else if (r.bottom > b.bottom) box.scrollTop += r.bottom - b.bottom + 8;
+  }
   var MV = window.MV;
   var app = document.getElementById("app");
   if (!app || !MV) return;
@@ -109,7 +118,7 @@
     });
     listEl.appendChild(frag);
     var sel = listEl.querySelector('.item[aria-selected="true"]');
-    if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: "nearest" });
+    if (sel) revealInList(sel);
   }
 
   function listItem(li, it) {
@@ -213,7 +222,7 @@
   }, 80));
   searchEl.addEventListener("keydown", function (ev) {
     if (ev.key === "Escape") { searchEl.value = ""; query = ""; renderList(); searchEl.blur(); }
-    else if (ev.key === "ArrowDown" && visible.length) { ev.preventDefault(); visible[0].focus(); visible[0].click(); }
+    else if (ev.key === "ArrowDown" && visible.length) { ev.preventDefault(); visible[0].focus({ preventScroll: true }); visible[0].click(); }
     else if (ev.key === "Enter" && visible.length) visible[0].click();
   });
 
@@ -341,7 +350,7 @@
       var i = -1, k;
       for (k = 0; k < visible.length; k++) { if (visible[k].getAttribute("aria-selected") === "true") i = k; }
       i = Math.max(0, Math.min(visible.length - 1, i + (ev.key === "ArrowDown" ? 1 : -1)));
-      if (visible[i]) { ev.preventDefault(); visible[i].click(); if (visible[i]) visible[i].focus(); }
+      if (visible[i]) { ev.preventDefault(); visible[i].click(); if (visible[i]) visible[i].focus({ preventScroll: true }); }
     }
   });
 

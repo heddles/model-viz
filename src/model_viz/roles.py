@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from model_viz.explain import NK, PL, WE
+from model_viz.explain import FEATURES, NK, PL, WE
 
 _WRITES = "writes into the residual stream"
 
@@ -634,6 +634,120 @@ def _meaning(kind: str, axis: str, part: str, role: dict, config: dict | None, h
     if axis == "col" and (low or dead):
         return ("That input feature is read weakly by this matrix. What it means is not known.", NK, None)
     return ("A group of rows is larger than the rest. What it means is not known.", NK, None)
+
+
+def _g(x: float) -> str:
+    return f"{x:.3g}"
+
+
+def _idx(indices: list, limit: int = 4) -> str:
+    shown = ", ".join(str(int(i)) for i in indices[:limit])
+    return shown + (" \u2026" if len(indices) > limit else "")
+
+
+# What a picture's features are, in general. Each row says what to look for and what it may mean, with the
+# reference's confidence label (goal/reference/interpretation.md: outlier dimensions, the super weight).
+SHAPE_LEGEND = [
+    {"look": "A tall or dark vertical stripe: one column far from the rest",
+     "means": "One input channel with unusually large weights: an outlier input channel. The reference ties such "
+              "channels to activation outliers that the model leans on, and to where low-bit quantization hurts most.",
+     "label": PL},
+    {"look": "A horizontal stripe: one row, or a block of rows, far from the rest",
+     "means": "One output feature stands out, or a group of rows does (for attention, a block of rows is one head). "
+              "Rows are what the tensor writes, so this is a feature the layer emits strongly.",
+     "label": PL},
+    {"look": "An isolated spike or bright cell",
+     "means": "A few very large weights (a heavy tail). A single such 'super weight' in an early feed-forward "
+              "down projection is reported to matter a lot in several model families, not in all.",
+     "label": PL},
+    {"look": "A flat, grey plane",
+     "means": "Weights close to zero over a region. By itself this does not say the model ignores that region.",
+     "label": NK},
+    {"look": "Stripes or rays in a side-on view, or a spiky histogram",
+     "means": "A quantized format: the file stores a few levels times a scale. That comes from the storage "
+              "format, not from what the model learned.",
+     "label": WE},
+    {"look": "Even speckle with no stripes",
+     "means": "Weights of similar size everywhere: no outlier channel or feature in this tensor.",
+     "label": ""},
+]
+
+
+def tensor_reading(res: dict, role: dict, name: str = "") -> dict:
+    """A live reading of ONE tensor's picture: what each axis is, what this tensor's numbers say, and a generic legend.
+
+    ``res`` is the inspect result (stats and patterns), ``role`` the describe_tensor result. Every observation
+    is a measurement of this tensor; the legend carries the reference's labels. Never raises."""
+    try:
+        return _tensor_reading(res if isinstance(res, dict) else {}, role if isinstance(role, dict) else {}, name)
+    except Exception:  # explanations must never break the viewer
+        return {"axes": {}, "headline": "", "points": [], "legend": SHAPE_LEGEND, "if_changed": {}}
+
+
+def _tensor_reading(res: dict, role: dict, name: str) -> dict:
+    st = res.get("stats") or {}
+    shape = res.get("shape") or []
+    one_d = len(shape) <= 1
+    rms, mx, mean, std = (st.get(k) for k in ("rms", "maxabs", "mean", "std"))
+    pats = res.get("patterns") or []
+    points: list[str] = []
+    axes = {
+        "x": "Columns (X axis): " + (str(role.get("cols") or "input features") if not one_d else "the channels, in order"),
+        "y": "Rows (Y axis): " + (str(role.get("rows") or "output features") if not one_d else "none: this is a single list of values"),
+        "z": "Height and colour (default): how large the weights in each block are (their RMS), on a fixed scale that is "
+             "never rescaled per tensor, so a tensor with larger weights really looks taller and brighter. The "
+             "'Height shows' menu switches to the signed average (orange above zero, blue below) or the peak weight.",
+    }
+    if isinstance(rms, (int, float)) and rms == rms and rms > 0:
+        peak = f" The largest weight is {_g(mx / rms)}x that." if isinstance(mx, (int, float)) and mx == mx else ""
+        points.append(f"Typical weight size (RMS) is {_g(rms)}.{peak}")
+    if one_d and isinstance(st.get("min"), (int, float)) and isinstance(st.get("max"), (int, float)):
+        points.append(f"One value per channel, from {_g(st['min'])} to {_g(st['max'])}.")
+    elif all(isinstance(v, (int, float)) and v == v for v in (mean, std)) and std > 0:
+        if abs(mean) < 0.1 * std:
+            points.append("Weights are balanced around zero (the average is close to nothing), so the surface has "
+                          "as much blue as orange.")
+        else:
+            points.append(f"Weights lean {'positive' if mean > 0 else 'negative'}: the average is {_g(mean)} against a "
+                          f"spread of {_g(std)}, so the surface sits {'above' if mean > 0 else 'below'} zero.")
+    zf = st.get("zero_fraction")
+    if isinstance(zf, (int, float)) and zf >= 0.01:
+        points.append(f"{zf * 100:.1f}% of the weights are exactly zero.")
+    stripes = 0
+    for p in pats:
+        k, ax = p.get("kind"), p.get("axis")
+        n = len(p.get("indices") or [])
+        if k in ("col_high", "row_high") and n:
+            stripes += 1
+            unit = ("input channel (column)" if n == 1 else "input channels (columns)") if ax == "col" else (
+                "output feature (row)" if n == 1 else "output features (rows)")
+            r = p.get("ratio")
+            points.append(f"{n} {unit} {'is' if n == 1 else 'are'} far larger than typical, seen as {'a ' if n == 1 else ''}{'vertical' if ax == 'col' else 'horizontal'} "
+                          f"{'stripe' if n == 1 else 'stripes'} (for example {'column' if ax == 'col' else 'row'} {_idx(p['indices'])}"
+                          + (f", about {_g(r)}x the typical size" if isinstance(r, (int, float)) and r else "") + ").")
+        elif k in ("col_dead", "row_dead") and n:
+            points.append(f"{n} {'columns' if ax == 'col' else 'rows'} are all (almost) zero, for example {_idx(p['indices'])}.")
+        elif k == "heavy_tail":
+            r = p.get("ratio")
+            points.append("A few weights are far larger than the rest" + (f" (the largest is {_g(r)}x the typical size)." if r else "."))
+        elif k == "discrete_levels":
+            points.append(f"The weights sit on only about {p.get('count')} distinct levels: a quantized format.")
+    if one_d:
+        headline = "A single line of per-channel values: read it as a bar chart, one bar per channel."
+    elif stripes:
+        headline = "Stripes: a few channels or features are much larger than the rest of this tensor."
+    elif any(p.get("kind") == "heavy_tail" for p in pats):
+        headline = "Mostly even, with a few very large weights standing out as spikes."
+    elif any(p.get("kind") == "discrete_levels" for p in pats):
+        headline = "Quantized: the weights take only a few distinct values."
+    else:
+        headline = "No stripes and no spikes beyond the usual spread: an even surface."
+    return {"axes": axes, "headline": headline, "points": points, "legend": SHAPE_LEGEND,
+            "if_changed": {"known": FEATURES["similar"]["known"], "known_label": FEATURES["similar"]["known_label"],
+                           "unknown": ("What a particular change of training data or recipe does to this tensor is not "
+                                       "known from the reference. To see it, open the same tensor in another model and "
+                                       "compare the pictures."),
+                           "unknown_label": NK}}
 
 
 def explain_pattern(pattern: dict, role: dict, config: dict | None) -> dict:

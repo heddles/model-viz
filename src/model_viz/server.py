@@ -807,6 +807,7 @@ def h_inspect(handler: "Handler", m: re.Match) -> tuple[int, object]:
     out["role"] = role
     if roles is not None:
         out["glossary"] = roles.glossary()
+        out["reading"] = roles.tensor_reading(out, role or {}, name)
     return 200, out
 
 
@@ -814,7 +815,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 _JS = b"application/javascript; charset=utf-8"
 _CSS = b"text/css; charset=utf-8"
 STATIC_FILES = {"viewer.js": _JS, "terrain.js": _JS, "model.js": _JS, "common.js": _JS, "heatmap.js": _JS,
-                "panel.js": _JS, "explorer.js": _JS, "index.js": _JS, "overview.js": _JS, "switcher.js": _JS,
+                "panel.js": _JS, "explorer.js": _JS, "index.js": _JS, "overview.js": _JS, "switcher.js": _JS, "scope.js": _JS,
                 "app.css": _CSS}
 
 
@@ -855,7 +856,7 @@ ROUTES: list[tuple[str, re.Pattern, Callable]] = [
     ("GET", re.compile(r"^/api/analysis/distances$"), h_distances),
     ("GET", re.compile(r"^/api/analysis/mantel$"), h_mantel),
     ("GET", re.compile(r"^/api/analysis/terrain-diff$"), h_terrain_diff),
-    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js|common\.js|heatmap\.js|panel\.js|explorer\.js|index\.js|overview\.js|switcher\.js|app\.css)$"), h_static),
+    ("GET", re.compile(r"^/static/(viewer\.js|terrain\.js|model\.js|common\.js|heatmap\.js|panel\.js|explorer\.js|index\.js|overview\.js|switcher\.js|scope\.js|app\.css)$"), h_static),
 ]
 
 

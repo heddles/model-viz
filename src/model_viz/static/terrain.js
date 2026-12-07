@@ -13,6 +13,8 @@
       if (!r.ok) { st.textContent = "Could not load difference (HTTP " + r.status + ")."; return null; }
       return r.json();
     }).then(function (d) {
+      window.MV_DIFF = d || null;
+      document.dispatchEvent(new CustomEvent("mv-diff", { detail: d || null }));
       if (!d) return;
       if (!d.comparable) { st.textContent = "Not comparable: " + d.reason; return; }
       var m = d.max_abs || 1e-9;
@@ -37,7 +39,7 @@
         " (log10 RMS, b minus a)";
       d.top.forEach(function (t) {
         var li = document.createElement("li");
-        li.textContent = "layer " + t.layer + ", channels " + t.channels[0] + "\u2013" + t.channels[1] +
+        li.textContent = "layer " + t.layer + ", " + (t.channels[1] - 1 <= t.channels[0] ? "channel " + t.channels[0] : "channels " + t.channels[0] + "\u2013" + (t.channels[1] - 1)) +
           ": " + (t.diff >= 0 ? "+" : "") + fmt(t.diff);
         top.appendChild(li);
       });
@@ -60,8 +62,8 @@
   var VS = "attribute vec3 p;attribute vec3 n;uniform mat4 m;uniform vec3 lt;uniform vec2 yr;" +
     "varying float v;void main(){float d=max(dot(n,lt),0.0);float t=clamp((p.y-yr.x)/yr.y,0.0,1.0);" +
     "v=(0.35+0.5*d)*(1.0-0.3*t);gl_Position=m*vec4(p,1.0);}";
-  var FS = "precision mediump float;varying float v;uniform float edge;uniform float band;" +
-    "void main(){if(edge>0.5){gl_FragColor=vec4(0.86,0.8,0.93,1.0);return;}" +
+  var FS = "precision mediump float;varying float v;uniform float edge;uniform float band;uniform vec3 ac;" +
+    "void main(){if(edge>2.5){gl_FragColor=vec4(ac,1.0);return;}if(edge>0.5){gl_FragColor=vec4(0.86,0.8,0.93,1.0);return;}" +
     "float l=clamp(v,0.0,1.0);if(band>0.5)l=0.18+0.3*l;gl_FragColor=vec4(hsl(285.0/360.0,0.55,l),1.0);}";
   FS = FS.replace("void main", "float hue(float p,float q,float t){if(t<0.0)t+=1.0;if(t>1.0)t-=1.0;" +
     "if(t<1.0/6.0)return p+(q-p)*6.0*t;if(t<0.5)return q;if(t<2.0/3.0)return p+(q-p)*(2.0/3.0-t)*6.0;return p;}" +
@@ -90,9 +92,9 @@
     var lp = gl.getAttribLocation(prog, "p"), ln = gl.getAttribLocation(prog, "n");
     var uM = gl.getUniformLocation(prog, "m"), uL = gl.getUniformLocation(prog, "lt");
     var uY = gl.getUniformLocation(prog, "yr"), uE = gl.getUniformLocation(prog, "edge");
-    var uB = gl.getUniformLocation(prog, "band");
-    var bufT = gl.createBuffer(), bufL = gl.createBuffer(), bufN = gl.createBuffer();
-    S.nt = 0;
+    var uB = gl.getUniformLocation(prog, "band"), uA = gl.getUniformLocation(prog, "ac");
+    var bufT = gl.createBuffer(), bufL = gl.createBuffer(), bufN = gl.createBuffer(), bufA = gl.createBuffer();
+    S.nt = 0; S.na = 0; S.axesOn = true;
     S.yr = [0, 1];
     S.setMesh = function (layers, bins, heights, base, yr) {
       var L = layers, B = bins, y = [], i, j;
@@ -152,6 +154,7 @@
       S.mvp = mul(pr, mul(tr, mul(rot, [1, 0, 0, 0, 0, ym, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])));
       gl.uniformMatrix4fv(uM, false, new Float32Array(S.mvp));
       gl.uniform3f(uL, 0.3, 0.8, 0.5);
+      if (canvas.getAttribute("data-theme") === "dark") gl.uniform3f(uA, 0.66, 0.62, 0.78); else gl.uniform3f(uA, 0.42, 0.4, 0.5);
       gl.uniform2f(uY, S.yr[0], S.yr[1]);
       function pass(buf, mode, cnt, edge) {
         if (!cnt) return;
@@ -166,8 +169,34 @@
       gl.disable(gl.POLYGON_OFFSET_FILL);
       pass(bufN, gl.TRIANGLES, S.nt, 0);
       pass(bufL, gl.LINES, S.lines, 1);
+      if (S.axesOn && S.na) { gl.disable(gl.DEPTH_TEST); pass(bufA, gl.LINES, S.na, 3); }
+      if (S.onDraw) S.onDraw();
     };
     function redraw() { if (!S.pending) { S.pending = true; requestAnimationFrame(S.draw); } }
+    S.redraw = redraw;
+    // Reference frame: the model's median level (height 0) as a rectangle, and a one-decade scale bar standing on a
+    // back corner. Both are in the same world units as the surface (E per decade), so they are true to the data.
+    S.setFrame = function (barX, barZ) {
+      var v = [], r = [[-.5, -.5, .5, -.5], [.5, -.5, .5, .5], [.5, .5, -.5, .5], [-.5, .5, -.5, -.5]], k = 0.012;
+      r.forEach(function (q) { v.push(q[0], 0, q[1], 0, 1, 0, q[2], 0, q[3], 0, 1, 0); });
+      if (barX != null) {
+        [[0, 0], [k, 0], [-k, 0]].forEach(function (o) {
+          v.push(barX + o[0], 0, barZ, 0, 1, 0, barX + o[0], E, barZ, 0, 1, 0);
+        });
+        v.push(barX - 0.03, E, barZ, 0, 1, 0, barX + 0.03, E, barZ, 0, 1, 0, barX - 0.03, 0, barZ, 0, 1, 0, barX + 0.03, 0, barZ, 0, 1, 0);
+      }
+      gl.bindBuffer(gl.ARRAY_BUFFER, bufA); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.STATIC_DRAW);
+      S.na = v.length / 6; redraw();
+    };
+    // Client-relative pixel position of a world point, or null when it is behind the camera.
+    S.toPixel = function (x, y, z) {
+      var m = S.mvp;
+      if (!m) return null;
+      var w = m[3] * x + m[7] * y + m[11] * z + m[15];
+      if (w <= 0) return null;
+      return [((m[0] * x + m[4] * y + m[8] * z + m[12]) / w + 1) / 2 * canvas.clientWidth,
+              (1 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / w) / 2 * canvas.clientHeight];
+    };
     // Nearest grid vertex to a client point, as {i: layer index, j: bin}, or null.
     S.pick = function (cx, cy) {
       var g = S.grid, m = S.mvp;
@@ -264,6 +293,16 @@
     }).catch(function (e) { say("Could not load terrain (" + e.message + ")."); return null; });
   }
 
+  // "Axes and labels" checkboxes (overview terrain, /compare): one switch for every scene on the page.
+  ["ov-axes", "cmp-axes"].forEach(function (id) {
+    var box = document.getElementById(id);
+    if (!box) return;
+    box.addEventListener("change", function () {
+      canvases.forEach(function (c) { if (c.mvScene) { c.mvScene.axesOn = box.checked; c.mvScene.redraw(); } });
+      axesPref = box.checked;
+    });
+  });
+  var axesPref = true;
   var groups = {};
   canvases.forEach(function (c) {
     var g = c.getAttribute("data-group");
@@ -319,6 +358,63 @@
       if (p) window.location.href = "/view/" + encodeURIComponent(model) + "?layer=" + item.d.layers[p.i];
     });
   }
+  // Axis labels over the canvas (HTML, positioned from the real 3D projection so they stay true as you rotate):
+  // channel ends and title along the front edge, layer ends and title along the left edge, and the height key
+  // (a one-decade bar and the median level) on a back corner. Toggle with the "Axes and labels" checkbox.
+  function addAxes(item, S, base) {
+    var c = item.c, fig = c.parentNode;
+    if (!c.hasAttribute("data-axes") || !fig) return;
+    var ov = document.createElement("div"), d = item.d, ls = d.layers, hid = d.hidden || d.bins, tag = {};
+    S.axesOn = axesPref;
+    ov.className = "terrain-axes"; ov.setAttribute("aria-hidden", "true");
+    function mk(k, text, cls) { var e = document.createElement("span"); e.className = "ax" + (cls ? " " + cls : ""); e.textContent = text; ov.appendChild(e); tag[k] = e; }
+    mk("c0", "channel 0"); mk("c1", "channel " + (hid - 1)); mk("cT", "hidden channel \u2192", "title");
+    mk("l0", "layer " + ls[0] + " (input)"); mk("l1", "layer " + ls[ls.length - 1] + " (output)"); mk("lT", "layer depth \u2192", "title");
+    mk("hT", "up = 10\u00d7 larger weights", "key");
+    // alone the frame is this model's median; side by side it is one shared level for both, so say so
+    mk("hB", (c.getAttribute("data-group") ? "shared frame RMS " : "median RMS ") + fmt(Math.pow(10, base)), "key");
+    fig.appendChild(ov);
+    // Labels are placed in priority order; one that would overlap an earlier label is nudged down, and dropped
+    // (titles first) when there is no room, so nothing is ever drawn on top of another label.
+    var reqs, placed;
+    function want(k, p, dx, dy, anchor) { reqs[k] = p ? { x: p[0] + dx, y: p[1] + dy, anchor: anchor } : null; }
+    function hit(x, y, w, h) {
+      return placed.some(function (q) { return x < q.x + q.w + 2 && x + w + 2 > q.x && y < q.y + q.h + 1 && y + h + 1 > q.y; });
+    }
+    function layout() {
+      ["c0", "c1", "l0", "l1", "hT", "hB", "cT", "lT"].forEach(function (k) {
+        var e = tag[k], r = reqs[k];
+        if (!r) { e.hidden = true; return; }
+        e.hidden = false;
+        var w = e.offsetWidth, h = e.offsetHeight, x = r.x - (r.anchor === "right" ? w : r.anchor === "left" ? 0 : w / 2);
+        x = Math.max(2, Math.min(c.clientWidth - w - 2, x));
+        var y = Math.max(2, Math.min(c.clientHeight - h - 2, r.y)), tries = 0;
+        while (hit(x, y, w, h) && tries++ < 4) y = Math.min(c.clientHeight - h - 2, y + h + 2);
+        if (hit(x, y, w, h)) { e.hidden = true; return; }
+        placed.push({ x: x, y: y, w: w, h: h });
+        e.style.left = Math.round(x) + "px"; e.style.top = Math.round(y) + "px";
+      });
+    }
+    S.onDraw = function () {
+      ov.hidden = !S.axesOn;
+      if (!S.axesOn) return;
+      ov.style.left = c.offsetLeft + "px"; ov.style.top = c.offsetTop + "px";
+      ov.style.width = c.clientWidth + "px"; ov.style.height = c.clientHeight + "px";
+      var a = S.toPixel(0, 0, -0.5), b = S.toPixel(0, 0, 0.5), l = S.toPixel(-0.5, 0, 0), r = S.toPixel(0.5, 0, 0);
+      if (!a || !b || !l || !r) return;
+      var zf = a[1] > b[1] ? -0.5 : 0.5, xl = l[0] <= r[0] ? -0.5 : 0.5, xr = -xl, zb = -zf;
+      var key = xr + "," + zb;
+      if (S.barKey !== key) { S.barKey = key; S.setFrame(xr, zb); }
+      reqs = {}; placed = [];
+      want("c0", S.toPixel(-0.5, 0, zf), 0, 6); want("c1", S.toPixel(0.5, 0, zf), 0, 6);
+      want("cT", S.toPixel(0, 0, zf), 0, 24);
+      want("l0", S.toPixel(xl, 0, -0.5), -8, -8, "right"); want("l1", S.toPixel(xl, 0, 0.5), -8, -8, "right");
+      want("lT", S.toPixel(xl, 0, 0), -12, 4, "right");
+      want("hT", S.toPixel(xr, E, zb), 10, -8, "left"); want("hB", S.toPixel(xr, 0, zb), 10, 2, "left");
+      layout();
+    };
+    S.setFrame(0.5, -0.5); S.barKey = "0.5,-0.5";
+  }
   function show(item, base, yr) {
     var S = Scene(item.c, item.say);
     if (!S) return;
@@ -330,6 +426,7 @@
     var idle = typeof item.d.note === "string" && item.d.note ? item.d.note + " " + m : m;
     item.say(idle);
     hover(item, S, idle);
+    addAxes(item, S, base);
   }
   function range(items, base) {
     var lo = Infinity, hi = -Infinity;
